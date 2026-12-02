@@ -2,113 +2,70 @@ package spotifydefault
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"html"
 	"net/http"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Barben360/spotify-tools/app/services/logger"
 	"github.com/Barben360/spotify-tools/app/spotify"
 	"github.com/Barben360/spotify-tools/app/spotify/default/spotifyclient"
-	"github.com/go-playground/validator/v10"
 	"go.uber.org/zap"
 )
 
 func (s *Spotify) GetPlaylist(ctx context.Context, playlistID string) (*spotify.Playlist, error) {
+	playlist, _, err := s.getPlaylist(ctx, playlistID)
+	return playlist, err
+}
+
+// getPlaylist also returns every entry of the playlist in order, with nil
+// for an entry that is no longer available (Spotify sends "track": null):
+// positions in API calls count those too.
+func (s *Spotify) getPlaylist(ctx context.Context, playlistID string) (*spotify.Playlist, []*spotify.Item, error) {
 	var resp *spotifyclient.PlaylistObject
-	if _, err := s.authExec(ctx, func(ctx context.Context) (*http.Response, error) {
+	if _, err := s.authExec(ctx, fmt.Sprintf("get playlist %s", playlistID), idempotent, func(ctx context.Context) (*http.Response, error) {
 		var err error
 		var httpResp *http.Response
 		resp, httpResp, err = s.httpOpenAPIClient.PlaylistsApi.GetPlaylist(ctx, playlistID).Execute()
 		return httpResp, err
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tracks := resp.GetTracks()
-	itemsRet := make([]*spotify.Item, 0, tracks.GetTotal())
-	for _, item := range tracks.GetItems() {
-		track, ok := item.GetTrackOk()
-		if !ok {
-			logger.FromContext(ctx).Warn("track is undefined, this element may not be available any more, skipping.")
-			continue
-		}
-		if track.TrackObject != nil {
-			itemsRet = append(itemsRet, &spotify.Item{
-				ID:          track.TrackObject.GetId(),
-				URI:         track.TrackObject.GetUri(),
-				Name:        track.TrackObject.GetName(),
-				Type:        spotify.ItemTypeTrack,
-				Duration:    time.Duration(track.TrackObject.GetDurationMs()) * time.Millisecond,
-				AddedAt:     item.GetAddedAt(),
-				ReleaseDate: track.TrackObject.Album.GetReleaseDate(),
-			})
-		} else if track.EpisodeObject != nil {
-			itemsRet = append(itemsRet, &spotify.Item{
-				ID:          track.EpisodeObject.GetId(),
-				URI:         track.EpisodeObject.GetUri(),
-				Name:        track.EpisodeObject.GetName(),
-				Type:        spotify.ItemTypeEpisode,
-				Duration:    time.Duration(track.EpisodeObject.GetDurationMs()) * time.Millisecond,
-				AddedAt:     item.GetAddedAt(),
-				ReleaseDate: track.EpisodeObject.GetReleaseDate(),
-			})
-		} else {
-			return nil, fmt.Errorf("unknown track type")
-		}
+	entries := make([]*spotify.Item, 0, tracks.GetTotal())
+	entries, err := appendPlaylistEntries(ctx, playlistID, entries, tracks.GetItems())
+	if err != nil {
+		return nil, nil, err
 	}
 	next := tracks.GetNext()
 	offset := tracks.GetOffset()
 	limit := tracks.GetLimit()
 	for next != "" {
-		var resp *spotifyclient.PagingPlaylistTrackObject
-		if _, err := s.authExec(ctx, func(ctx context.Context) (*http.Response, error) {
+		var page *spotifyclient.PagingPlaylistTrackObject
+		pageOffset := offset + limit
+		if _, err := s.authExec(ctx, fmt.Sprintf("get items of playlist %s at offset %d", playlistID, pageOffset), idempotent, func(ctx context.Context) (*http.Response, error) {
 			var err error
 			var httpResp *http.Response
-			resp, httpResp, err = s.httpOpenAPIClient.PlaylistsApi.GetPlaylistsTracks(ctx, playlistID).Offset(offset + limit).Limit(limit).Execute()
+			page, httpResp, err = s.httpOpenAPIClient.PlaylistsApi.GetPlaylistsTracks(ctx, playlistID).Offset(pageOffset).Limit(limit).Execute()
 			return httpResp, err
 		}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		next = resp.GetNext()
-		offset = resp.GetOffset()
-		// Using the default limit
-		for _, item := range resp.GetItems() {
-			track, ok := item.GetTrackOk()
-			if !ok {
-				logger.FromContext(ctx).Warn("track is undefined, this element may not be available any more, skipping.")
-				continue
-			}
-			if track.TrackObject != nil {
-				itemsRet = append(itemsRet, &spotify.Item{
-					ID:          track.TrackObject.GetId(),
-					URI:         track.TrackObject.GetUri(),
-					Name:        track.TrackObject.GetName(),
-					Type:        spotify.ItemTypeTrack,
-					Duration:    time.Duration(track.TrackObject.GetDurationMs()) * time.Millisecond,
-					AddedAt:     item.GetAddedAt(),
-					ReleaseDate: track.TrackObject.Album.GetReleaseDate(),
-				})
-			} else if track.EpisodeObject != nil {
-				itemsRet = append(itemsRet, &spotify.Item{
-					ID:          track.EpisodeObject.GetId(),
-					URI:         track.EpisodeObject.GetUri(),
-					Name:        track.EpisodeObject.GetName(),
-					Type:        spotify.ItemTypeEpisode,
-					Duration:    time.Duration(track.EpisodeObject.GetDurationMs()) * time.Millisecond,
-					AddedAt:     item.GetAddedAt(),
-					ReleaseDate: track.EpisodeObject.GetReleaseDate(),
-				})
-			} else {
-				return nil, fmt.Errorf("unknown track type")
-			}
+		next = page.GetNext()
+		offset = page.GetOffset()
+		if entries, err = appendPlaylistEntries(ctx, playlistID, entries, page.GetItems()); err != nil {
+			return nil, nil, err
 		}
 	}
-	for _, item := range itemsRet {
-		item.TryResolveReleaseDate(ctx)
+	items := make([]*spotify.Item, 0, len(entries))
+	for _, item := range entries {
+		if item != nil {
+			item.TryResolveReleaseDate(ctx)
+			items = append(items, item)
+		}
 	}
 	return &spotify.Playlist{
 		ID:   resp.GetId(),
@@ -118,53 +75,61 @@ func (s *Spotify) GetPlaylist(ctx context.Context, playlistID string) (*spotify.
 		// app, so re-submitting it for an update doesn't compound the escaping on every run.
 		Description: html.UnescapeString(resp.GetDescription()),
 		IsPublic:    resp.GetPublic(),
-		Items:       itemsRet,
-	}, nil
+		Items:       items,
+	}, entries, nil
+}
+
+func appendPlaylistEntries(ctx context.Context, playlistID string, entries []*spotify.Item, page []spotifyclient.PlaylistTrackObject) ([]*spotify.Item, error) {
+	for _, item := range page {
+		track, ok := item.GetTrackOk()
+		if !ok {
+			logger.FromContext(ctx).Warn("track is undefined, this element may not be available any more, skipping.")
+			entries = append(entries, nil)
+			continue
+		}
+		switch {
+		case track.TrackObject != nil:
+			entries = append(entries, &spotify.Item{
+				ID:          track.TrackObject.GetId(),
+				URI:         track.TrackObject.GetUri(),
+				Name:        track.TrackObject.GetName(),
+				Type:        spotify.ItemTypeTrack,
+				Duration:    time.Duration(track.TrackObject.GetDurationMs()) * time.Millisecond,
+				AddedAt:     item.GetAddedAt(),
+				ReleaseDate: track.TrackObject.Album.GetReleaseDate(),
+			})
+		case track.EpisodeObject != nil:
+			entries = append(entries, &spotify.Item{
+				ID:          track.EpisodeObject.GetId(),
+				URI:         track.EpisodeObject.GetUri(),
+				Name:        track.EpisodeObject.GetName(),
+				Type:        spotify.ItemTypeEpisode,
+				Duration:    time.Duration(track.EpisodeObject.GetDurationMs()) * time.Millisecond,
+				AddedAt:     item.GetAddedAt(),
+				ReleaseDate: track.EpisodeObject.GetReleaseDate(),
+			})
+		default:
+			return nil, fmt.Errorf("get playlist %s: unknown track type", playlistID)
+		}
+	}
+	return entries, nil
 }
 
 var descriptionLatestUpdateDateRegexp = regexp.MustCompile(`-- Latest update: (?:.*)$`)
 
 func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotify.PlaylistFilterConfig) error {
-	// Validate filter config
-	validate := validator.New()
-	err := validate.Struct(filterConfig)
-	if err != nil {
-		validationErrors, ok := err.(validator.ValidationErrors)
-		if ok {
-			errs := make([]error, len(validationErrors))
-			for i, validationError := range validationErrors {
-				errs[i] = validationError
-			}
-			return errors.Join(errs...)
-		}
+	if err := filterConfig.Validate(); err != nil {
 		return err
 	}
-	var location *time.Location
-	if filterConfig.LatestUpdateDateLocation != "" {
-		location, err = time.LoadLocation(filterConfig.LatestUpdateDateLocation)
-		if err != nil {
-			return fmt.Errorf("invalid location %q: %w", filterConfig.LatestUpdateDateLocation, err)
-		}
-	} else {
-		location = time.UTC
+	location, err := filterConfig.Location()
+	if err != nil {
+		return err
 	}
 
 	logger.FromContext(ctx).Info("applying filter", zap.String("target_playlist_id", filterConfig.TargetPlaylistID), zap.String("filter_description", filterConfig.Description))
 
-	// Resolve regexp from filters
-	regExpMap := make(map[string]*regexp.Regexp)
-	for _, src := range filterConfig.Sources {
-		if src.Filters.ItemNameRegexp != "" {
-			regExp, err := regexp.Compile(src.Filters.ItemNameRegexp)
-			if err != nil {
-				return fmt.Errorf("invalid regexp %q: %w", src.Filters.ItemNameRegexp, err)
-			}
-			regExpMap[src.Filters.ItemNameRegexp] = regExp
-		}
-	}
-
 	// Get target playlist
-	targetPlaylist, err := s.GetPlaylist(ctx, filterConfig.TargetPlaylistID)
+	targetPlaylist, targetEntries, err := s.getPlaylist(ctx, filterConfig.TargetPlaylistID)
 	if err != nil {
 		return err
 	}
@@ -179,6 +144,10 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 	for _, src := range filterConfig.Sources {
 		// Copying context in loop scope for contextual logging
 		ctx := ctx
+		regExp, err := src.Filters.Regexp()
+		if err != nil {
+			return err
+		}
 		// Get source playlist or show with all episodes
 		var items []*spotify.Item
 		if src.PlaylistID != "" {
@@ -189,7 +158,7 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 			l := &logger.Logger{Logger: logger.FromContext(ctx).With(zap.String("source", playlist.Name), zap.String("source_type", "playlist"))}
 			ctx = l.ToContext(ctx)
 			items = playlist.Items
-		} else if src.ShowID != "" {
+		} else {
 			show, err := s.GetShow(ctx, src.ShowID)
 			if err != nil {
 				return err
@@ -197,8 +166,6 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 			l := &logger.Logger{Logger: logger.FromContext(ctx).With(zap.String("source", show.Name), zap.String("source_type", "show"))}
 			ctx = l.ToContext(ctx)
 			items = show.Episodes
-		} else {
-			return fmt.Errorf("either playlist or show ID must be set")
 		}
 
 		// Filter episodes and skip episodes already in target playlist
@@ -211,12 +178,9 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 				continue
 			}
 			// Is it matching filters?
-			if src.Filters.ItemNameRegexp != "" {
-				regExp := regExpMap[src.Filters.ItemNameRegexp]
-				if !regExp.MatchString(item.Name) {
-					logger.FromContext(ctx).Debug("skipping item not matching regexp")
-					continue
-				}
+			if regExp != nil && !regExp.MatchString(item.Name) {
+				logger.FromContext(ctx).Debug("skipping item not matching regexp")
+				continue
 			}
 			// Is it matching duration?
 			if src.Filters.MinDuration != 0 && item.Duration < time.Duration(src.Filters.MinDuration)*time.Second {
@@ -227,47 +191,35 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 				logger.FromContext(ctx).Debug("skipping item with too long duration")
 				continue
 			}
-			// Filter passed, adding item to the list
+			// Two sources can yield the same item: add it once.
+			targetPlaylistItemsMap[item.ID] = item
 			logger.FromContext(ctx).Info("adding item to the list")
 			itemsToAdd = append(itemsToAdd, item)
 		}
 	}
 
-	// Note: even if there is no item to add, we continue to reorder items, they could have been manually reordered by error
-
-	// Ordering items to add by release date
-	if filterConfig.OrderBy == spotify.PlaylistOrderReleaseDate {
-		sort.Slice(itemsToAdd, func(i, j int) bool {
-			return itemsToAdd[i].ReleaseDateTime.Before(itemsToAdd[j].ReleaseDateTime)
-		})
-	} else {
-		sort.Slice(itemsToAdd, func(i, j int) bool {
-			return itemsToAdd[i].GetFallbackDate().Before(itemsToAdd[j].GetFallbackDate())
-		})
+	// Add items at the end of the target playlist, in order
+	sortItems(itemsToAdd, filterConfig.OrderBy)
+	if err := s.playlistAppendItems(ctx, filterConfig.TargetPlaylistID, itemsToAdd, nonIdempotent); err != nil {
+		return err
+	}
+	// Spotify dates the new entries now: mirror it for the added_at order.
+	now := time.Now()
+	for _, item := range itemsToAdd {
+		item.AddedAt = now
 	}
 
-	// Add items at the end of the target playlist
-	err = s.playlistAppendItems(ctx, filterConfig.TargetPlaylistID, itemsToAdd)
+	// Even with nothing to add, the playlist may have been reordered by hand
+	// or hold duplicates: put it in order with moves, which never remove an
+	// item, so an interrupted run leaves it partly sorted, never shorter.
+	entries := slices.Concat(targetEntries, itemsToAdd)
+	entries, err = s.playlistRemoveDuplicates(ctx, filterConfig.TargetPlaylistID, entries)
 	if err != nil {
 		return err
 	}
-
-	// Reorder items if needed
-	allItems := append(targetPlaylist.Items, itemsToAdd...)
-	allItemsOriginal := make([]*spotify.Item, len(allItems))
-	copy(allItemsOriginal, allItems)
-	if filterConfig.OrderBy == spotify.PlaylistOrderReleaseDate {
-		sort.Slice(allItems, func(i, j int) bool {
-			return allItems[i].ReleaseDateTime.Before(allItems[j].ReleaseDateTime)
-		})
-	} else {
-		sort.Slice(allItems, func(i, j int) bool {
-			return allItems[i].GetFallbackDate().Before(allItems[j].GetFallbackDate())
-		})
-	}
-	// If order changed, reorder playlist
-	err = s.playlistReorder(ctx, filterConfig.TargetPlaylistID, allItems)
-	if err != nil {
+	wanted := slices.DeleteFunc(slices.Clone(entries), func(i *spotify.Item) bool { return i == nil })
+	sortItems(wanted, filterConfig.OrderBy)
+	if err := s.playlistReorder(ctx, filterConfig.TargetPlaylistID, entries, wanted); err != nil {
 		return err
 	}
 
@@ -293,23 +245,27 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 	return nil
 }
 
-func (s *Spotify) playlistAppendItems(ctx context.Context, playlistID string, items []*spotify.Item) error {
-	const batchSize = 100
-	urisBatches := make([][]string, 0)
-	currURIs := make([]string, 0, batchSize)
-	for _, item := range items {
-		currURIs = append(currURIs, item.URI)
-		if len(currURIs) == batchSize {
-			urisBatches = append(urisBatches, currURIs)
-			currURIs = make([]string, 0, batchSize)
+// sortItems sorts in place, keeping the current order of items with equal
+// dates so that the order does not flip from one run to the next.
+func sortItems(items []*spotify.Item, orderBy spotify.PlaylistOrder) {
+	key := (*spotify.Item).GetFallbackDate
+	if orderBy == spotify.PlaylistOrderReleaseDate {
+		key = func(i *spotify.Item) time.Time { return i.ReleaseDateTime }
+	}
+	slices.SortStableFunc(items, func(a, b *spotify.Item) int {
+		return key(a).Compare(key(b))
+	})
+}
+
+const playlistBatchSize = 100 // Spotify's limit per call
+
+func (s *Spotify) playlistAppendItems(ctx context.Context, playlistID string, items []*spotify.Item, kind callKind) error {
+	for chunk := range slices.Chunk(items, playlistBatchSize) {
+		uris := make([]string, len(chunk))
+		for i, item := range chunk {
+			uris[i] = item.URI
 		}
-	}
-	if len(currURIs) > 0 {
-		urisBatches = append(urisBatches, currURIs)
-	}
-	for _, uris := range urisBatches {
-		if _, err := s.authExec(ctx, func(ctx context.Context) (*http.Response, error) {
-			var httpResp *http.Response
+		if _, err := s.authExec(ctx, fmt.Sprintf("add %d items to playlist %s", len(uris), playlistID), kind, func(ctx context.Context) (*http.Response, error) {
 			_, httpResp, err := s.httpOpenAPIClient.PlaylistsApi.AddTracksToPlaylist(ctx, playlistID).RequestBody(map[string]interface{}{"uris": uris}).Execute()
 			return httpResp, err
 		}); err != nil {
@@ -319,47 +275,81 @@ func (s *Spotify) playlistAppendItems(ctx context.Context, playlistID string, it
 	return nil
 }
 
-func (s *Spotify) playlistReorder(ctx context.Context, playlistID string, items []*spotify.Item) error {
-	const batchSize = 100
-	allURIs := make([]string, 0, len(items))
-	for _, item := range items {
-		allURIs = append(allURIs, item.URI)
-	}
-
-	// First batch: PUT replaces the entire playlist with up to 100 items
-	firstBatch := allURIs
-	if len(firstBatch) > batchSize {
-		firstBatch = allURIs[:batchSize]
-	}
-	if _, err := s.authExec(ctx, func(ctx context.Context) (*http.Response, error) {
-		var httpResp *http.Response
-		_, httpResp, err := s.httpOpenAPIClient.PlaylistsApi.ReorderOrReplacePlaylistsTracks(ctx, playlistID).RequestBody(map[string]interface{}{"uris": firstBatch}).Execute()
-		return httpResp, err
-	}); err != nil {
-		return err
-	}
-
-	// Remaining batches: POST appends the rest
-	for i := batchSize; i < len(allURIs); i += batchSize {
-		end := i + batchSize
-		if end > len(allURIs) {
-			end = len(allURIs)
+// playlistRemoveDuplicates keeps one entry per item. Spotify removes items
+// by URI only (every copy at once), so each repeated item is removed, then
+// added back once at the end; the reorder puts it back in place. Returns the
+// entries as they are on Spotify afterwards.
+func (s *Spotify) playlistRemoveDuplicates(ctx context.Context, playlistID string, entries []*spotify.Item) ([]*spotify.Item, error) {
+	count := map[string]int{}
+	duplicates := []*spotify.Item{}
+	for _, item := range entries {
+		if item == nil {
+			continue
 		}
-		batch := allURIs[i:end]
-		if _, err := s.authExec(ctx, func(ctx context.Context) (*http.Response, error) {
-			var httpResp *http.Response
-			_, httpResp, err := s.httpOpenAPIClient.PlaylistsApi.AddTracksToPlaylist(ctx, playlistID).RequestBody(map[string]interface{}{"uris": batch}).Execute()
+		count[item.URI]++
+		if count[item.URI] == 2 {
+			duplicates = append(duplicates, item)
+		}
+	}
+	for _, item := range duplicates {
+		logger.FromContext(ctx).Warn("removing duplicates of an item", zap.String("item_uri", item.URI), zap.String("item_name", item.Name))
+		uri := item.URI
+		if _, err := s.authExec(ctx, fmt.Sprintf("remove duplicates of %s from playlist %s", uri, playlistID), idempotent, func(ctx context.Context) (*http.Response, error) {
+			_, httpResp, err := s.httpOpenAPIClient.PlaylistsApi.RemoveTracksPlaylist(ctx, playlistID).RemoveTracksPlaylistRequest(spotifyclient.RemoveTracksPlaylistRequest{
+				Tracks: []spotifyclient.RemoveTracksPlaylistRequestTracksInner{{Uri: &uri}},
+			}).Execute()
+			return httpResp, err
+		}); err != nil {
+			return nil, err
+		}
+		entries = slices.DeleteFunc(entries, func(e *spotify.Item) bool { return e != nil && e.URI == uri })
+		// Retried even after an ambiguous failure: a duplicate is better
+		// than losing the item.
+		if err := s.playlistAppendItems(ctx, playlistID, []*spotify.Item{item}, idempotent); err != nil {
+			return nil, fmt.Errorf("item %s was removed from playlist %s to drop its duplicates but could not be added back (the next run adds it again if a source still has it): %w", uri, playlistID, err)
+		}
+		entries = append(entries, item)
+	}
+	return entries, nil
+}
+
+// playlistReorder moves entries one at a time so that the playlist starts
+// with wanted, in order; unavailable entries (nil) end up after them. A move
+// never removes anything. entries is the playlist as it is on Spotify.
+func (s *Spotify) playlistReorder(ctx context.Context, playlistID string, entries []*spotify.Item, wanted []*spotify.Item) error {
+	cur := slices.Clone(entries)
+	moves := 0
+	for i, item := range wanted {
+		if cur[i] != nil && cur[i].URI == item.URI {
+			continue
+		}
+		j := i + 1 + slices.IndexFunc(cur[i+1:], func(e *spotify.Item) bool { return e != nil && e.URI == item.URI })
+		if j == i {
+			return fmt.Errorf("reorder playlist %s: item %s not found", playlistID, item.URI)
+		}
+		if _, err := s.authExec(ctx, fmt.Sprintf("move item %d of playlist %s to position %d", j, playlistID, i), idempotent, func(ctx context.Context) (*http.Response, error) {
+			_, httpResp, err := s.httpOpenAPIClient.PlaylistsApi.ReorderOrReplacePlaylistsTracks(ctx, playlistID).RequestBody(map[string]interface{}{
+				"range_start":   j,
+				"insert_before": i,
+				"range_length":  1,
+			}).Execute()
 			return httpResp, err
 		}); err != nil {
 			return err
 		}
+		moved := cur[j]
+		cur = slices.Insert(slices.Delete(cur, j, j+1), i, moved)
+		moves++
+	}
+	if moves > 0 {
+		logger.FromContext(ctx).Info("reordered playlist", zap.Int("moves", moves))
 	}
 	return nil
 }
 
 func (s *Spotify) playlistUpdateDescription(ctx context.Context, playlistID string, description string) error {
 	description = strings.TrimSpace(description)
-	if _, err := s.authExec(ctx, func(ctx context.Context) (*http.Response, error) {
+	if _, err := s.authExec(ctx, fmt.Sprintf("update description of playlist %s", playlistID), idempotent, func(ctx context.Context) (*http.Response, error) {
 		httpResp, err := s.httpOpenAPIClient.PlaylistsApi.ChangePlaylistDetails(ctx, playlistID).RequestBody(map[string]interface{}{
 			"description": description,
 		}).Execute()

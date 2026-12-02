@@ -2,15 +2,18 @@ version: "3.7"
 
 services:
   spotify-tools-grosses-tetes-filters:
-    image: barben360/spotify-tools:v1.0.0
+    image: ghcr.io/barben360/spotify-tools:latest
     pull_policy: always
     container_name: spotify-tools-grosses-tetes-filters
     restart: unless-stopped
     environment:
       - SPOTIFY_TOOLS_CLIENT_ID
       - SPOTIFY_TOOLS_CLIENT_SECRET
+      # Token cache in the data volume: kept when the container is recreated.
+      - SPOTIFY_TOOLS_CACHE_FILE=/data/.spotify-tools-cache.json
     ports:
       - 8080:8080
     volumes:
       - ./playlist-filter:/playlist-filter
+      - ./data:/data
     command: filter-playlists -f /playlist-filter/grosses-tetes.json --daemon -p 300s --dev

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/Barben360/spotify-tools/app/services/logger"
 	"github.com/Barben360/spotify-tools/app/spotify"
@@ -60,7 +61,9 @@ func New(ctx context.Context, cfg *AppConfig) (*App, error) {
 		}
 		log = &logger.Logger{Logger: logZap}
 	} else {
-		logZap, err := zap.NewProduction()
+		// No stack traces on errors: they are expected API failures, the
+		// message names the operation.
+		logZap, err := zap.NewProduction(zap.AddStacktrace(zap.DPanicLevel))
 		if err != nil {
 			panic(err)
 		}
@@ -144,11 +147,67 @@ func (a *App) GetShow(ctx context.Context, showID string) error {
 	return nil
 }
 
-func (a *App) PlaylistFilter(ctx context.Context, config *spotify.PlaylistFilterConfig) error {
+// PlaylistFilters applies every filter once. A failed target is logged and
+// does not stop the others, except on a fatal error (authorization lost),
+// which no other target can get past either.
+func (a *App) PlaylistFilters(ctx context.Context, cfg spotify.PlaylistFilterConfigSlice) error {
 	ctx = a.log.ToContext(ctx)
-	err := a.features.spotify.UpdatePlaylistFilter(ctx, config)
-	if err != nil {
-		return err
+	errs := []error{}
+	for _, config := range cfg {
+		err := a.features.spotify.UpdatePlaylistFilter(ctx, config)
+		if err == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		a.log.Error("playlist filter failed",
+			zap.String("target_playlist_id", config.TargetPlaylistID),
+			zap.String("filter_description", config.Description),
+			zap.Error(err))
+		errs = append(errs, err)
+		if spotify.IsFatal(err) {
+			break
+		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// RunPlaylistFiltersDaemon applies the filters every period until ctx is
+// cancelled. A failed run is retried at the next period; only a fatal error
+// (see spotify.IsFatal) stops it.
+func (a *App) RunPlaylistFiltersDaemon(ctx context.Context, cfg spotify.PlaylistFilterConfigSlice, period time.Duration) error {
+	if period <= 0 {
+		return fmt.Errorf("invalid period %s: must be positive", period)
+	}
+	return runDaemon(ctx, a.log, period, func(ctx context.Context) error {
+		return a.PlaylistFilters(ctx, cfg)
+	})
+}
+
+func runDaemon(ctx context.Context, log *logger.Logger, period time.Duration, run func(ctx context.Context) error) error {
+	for {
+		err := run(ctx)
+		if ctx.Err() != nil {
+			log.Info("stopping: shutdown requested")
+			return nil
+		}
+		nextRun := time.Now().Add(period)
+		switch {
+		case err == nil:
+			log.Info("run succeeded", zap.Time("next_run", nextRun))
+		case spotify.IsFatal(err):
+			return err
+		default:
+			log.Warn("run failed, retrying at the next run", zap.Time("next_run", nextRun))
+		}
+		t := time.NewTimer(period)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			log.Info("stopping: shutdown requested")
+			return nil
+		case <-t.C:
+		}
+	}
 }

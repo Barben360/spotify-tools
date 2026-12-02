@@ -2,9 +2,7 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"time"
 
 	"github.com/Barben360/spotify-tools/app"
 	"github.com/Barben360/spotify-tools/app/spotify"
@@ -37,35 +35,14 @@ func (c *CLI) getShowHandler(ctx context.Context, appInstance *app.App, args []s
 
 func (c *CLI) filterPlaylistsHandler(ctx context.Context, appInstance *app.App, args []string) error {
 	cfg := spotify.PlaylistFilterConfigSlice{}
-	err := c.getConfig(ctx, &cfg)
-	if err != nil {
-		return err
+	if err := c.getConfig(ctx, &cfg); err != nil {
+		return fmt.Errorf("could not read config: %w", err)
 	}
-	errChan := make(chan error)
-	go func() {
-		for {
-			errs := []error{}
-			for _, config := range cfg {
-				err := appInstance.PlaylistFilter(ctx, config)
-				if err != nil {
-					errs = append(errs, err)
-				}
-			}
-			if len(errs) > 0 {
-				errChan <- errors.Join(errs...)
-				return
-			}
-			if !c.daemonMode {
-				errChan <- nil
-				return
-			}
-			select {
-			case <-ctx.Done():
-				errChan <- nil
-			case <-time.After(c.period):
-				// continue
-			}
-		}
-	}()
-	return <-errChan
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid config: %w", err)
+	}
+	if c.daemonMode {
+		return appInstance.RunPlaylistFiltersDaemon(ctx, cfg, c.period)
+	}
+	return appInstance.PlaylistFilters(ctx, cfg)
 }

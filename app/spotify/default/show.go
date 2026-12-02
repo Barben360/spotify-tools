@@ -2,6 +2,7 @@ package spotifydefault
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -11,7 +12,7 @@ import (
 
 func (s *Spotify) GetShow(ctx context.Context, showID string) (*spotify.Show, error) {
 	var resp *spotifyclient.ShowObject
-	if _, err := s.authExec(ctx, func(ctx context.Context) (*http.Response, error) {
+	if _, err := s.authExec(ctx, fmt.Sprintf("get show %s", showID), idempotent, func(ctx context.Context) (*http.Response, error) {
 		var err error
 		var httpResp *http.Response
 		resp, httpResp, err = s.httpOpenAPIClient.ShowsApi.GetAShow(ctx, showID).Execute()
@@ -36,10 +37,11 @@ func (s *Spotify) GetShow(ctx context.Context, showID string) (*spotify.Show, er
 	limit := episodes.GetLimit()
 	for next != "" {
 		var resp *spotifyclient.PagingSimplifiedEpisodeObject
-		if _, err := s.authExec(ctx, func(ctx context.Context) (*http.Response, error) {
+		pageOffset := offset + limit
+		if _, err := s.authExec(ctx, fmt.Sprintf("get episodes of show %s at offset %d", showID, pageOffset), idempotent, func(ctx context.Context) (*http.Response, error) {
 			var err error
 			var httpResp *http.Response
-			resp, httpResp, err = s.httpOpenAPIClient.ShowsApi.GetAShowsEpisodes(ctx, showID).Offset(offset + limit).Limit(limit).Execute()
+			resp, httpResp, err = s.httpOpenAPIClient.ShowsApi.GetAShowsEpisodes(ctx, showID).Offset(pageOffset).Limit(limit).Execute()
 			return httpResp, err
 		}); err != nil {
 			return nil, err

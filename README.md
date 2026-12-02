@@ -90,6 +90,16 @@ Prints the authentication state and exits with:
 
 Removes the cached token file. Does not require Spotify app credentials. Never fails.
 
+### Daemon mode
+
+`filter-playlists --daemon -p <period>` applies the filters every period. It is built to run unattended:
+
+- Transient Spotify failures (network errors, timeouts, `429`, `5xx`) are retried with backoff; a target that still fails is logged and retried at the next run, without stopping the process or the other targets.
+- Every token refresh is saved to the cache file, so restarts keep the session even when Spotify rotates the refresh token.
+- The process exits (code 1) only when the config is invalid (checked at startup) or the authorization is lost (`auth login` needed).
+- Playlists are sorted with single-item moves, never by replacing their content: a run interrupted by a failure or a SIGTERM leaves a playlist partly sorted, never shorter. A second SIGTERM forces exit.
+- Persist the token cache in a directory (volume) and point `SPOTIFY_TOOLS_CACHE_FILE` into it, as in `examples/docker-compose.yml`: a container recreated by an image update then keeps the session.
+
 ## Run in Docker
 
 Using this tool in Docker is strongly advised (access and refresh tokens are written in clear on the disk). You can use [this public Docker image](https://ghcr.io/barben360/spotify-tools):
