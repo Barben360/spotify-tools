@@ -64,8 +64,8 @@ main.go
 - **Interface-driven**: `spotify.Spotifier` is an interface composed of `SpotifiyAuther`, `SpotifyPlaylister`, and `SpotifyShower`. The CLI and app layers depend only on the interface, not the concrete implementation.
 - **Context propagation**: The logger is stored in and retrieved from `context.Context` via `logger.ToContext` / `logger.FromContext`.
 - **Token caching on disk**: Access and refresh tokens are persisted to `/tmp/.spotify-tools-cache.json` (or `--config-cache-file`) to avoid re-authorization on every run.
-- **Retries**: `authExec` in `app/spotify/default/auth.go` wraps every API call: transient failures (network errors and timeouts, `429` honouring `Retry-After` up to 2 min, `500/502/503/504`) are retried with exponential backoff and jitter (`retry.go`, 5 attempts), and a `401` refreshes the access token once. Errors are `*APIError`, named after the operation (`get playlist <id>: 503 Service Unavailable: <Spotify message>`).
-- **Token persistence**: every token refresh rewrites the cache file atomically with mode 0600, keeping the new refresh token when Spotify rotates it, so a restart never needs a re-login.
+- **Retries**: `authExec` in `app/spotify/default/auth.go` wraps every API call: transient failures (network errors and timeouts, `429` honouring `Retry-After` up to 2 min, `500/502/503/504`) are retried with exponential backoff and jitter (`retry.go`, 5 attempts), and a `401` refreshes the access token once. A `nonIdempotent` call (appending items) is retried only on `429`: after a timeout or a `5xx` Spotify may have applied it, and a retry would add the items twice; the next run adds what is missing. Errors are `*APIError`, named after the operation (`get playlist <id>: 503 Service Unavailable: <Spotify message>`).
+- **Token persistence**: every token refresh rewrites the cache file atomically with mode 0600 (in place when it cannot be renamed over, e.g. a single bind-mounted file), keeping the new refresh token when Spotify rotates it, so a restart never needs a re-login.
 - **Fatal errors**: `spotify.ErrReauthRequired` (no refresh token, or `invalid_grant`) and `spotify.ErrInvalidClientCredentials` (`invalid_client`); `spotify.IsFatal` tells them apart from errors a later run can fix.
 - **Pagination**: Both playlist and show fetching loop over paginated API responses transparently.
 
@@ -100,7 +100,7 @@ main.go
 | `--daemon` | `false` | Run repeatedly on a timer |
 | `-p / --period` | `1h` | Interval between runs in daemon mode |
 
-Daemon mode (`app.RunPlaylistFiltersDaemon`): the config is validated at startup (exit 1 on error). A failed target is logged and the other targets still run; a failed run is retried at the next period. Only a fatal error (authorization lost) ends the process, with exit 1, so a restart loop signals it. SIGTERM/SIGINT stops at once between runs, aborts reads in flight, and lets a playlist rewrite in flight finish (a second signal forces exit 130): give the container a stop grace period of about 2 minutes.
+Daemon mode (`app.RunPlaylistFiltersDaemon`): the config is validated at startup (exit 1 on error). A failed target is logged and the other targets still run; a failed run is retried at the next period. Only a fatal error (authorization lost) ends the process, with exit 1, so a restart loop signals it. SIGTERM/SIGINT stops at once: calls in flight are cancelled, which never shortens a playlist (see below); a second signal forces exit 130.
 
 ## filter-playlists Config Schema
 
@@ -134,7 +134,9 @@ Filter behaviour:
 2. Items that do not match `item_name_regexp` are skipped.
 3. Items outside `[min_duration, max_duration]` are skipped.
 4. Surviving items are appended to the target playlist (an item found by two sources once).
-5. The playlist is deduplicated and sorted by `order_by` (stable sort: equal dates keep their order); it is rewritten only when that differs from its current content. A rewrite (PUT of the first 100 items, then POSTs) ignores cancellation, since stopping halfway would leave the playlist truncated.
+5. Appended items get `added_at` = now locally, as Spotify dates them.
+6. Duplicates are removed (Spotify deletes by URI, every copy: the item is deleted then added back once).
+7. The playlist is sorted by `order_by` (stable: equal dates keep their order) with single-item moves (`range_start`/`insert_before`), never by replacing its content: an interrupted run leaves it partly sorted, never shorter. Positions count unavailable entries (`"track": null`), which end up after the sorted items. An already sorted playlist costs no call.
 
 ## Development Setup
 
@@ -188,7 +190,7 @@ export SPOTIFY_TOOLS_CLIENT_SECRET=<secret>
 go test -race $(go list ./... | grep -v /spotifyclient)
 ```
 
-`app/spotify/default/stability_test.go` runs the filter against a fake Spotify server (`httptest`): retries, token refresh and rotation, fatal auth errors, rewrite decisions, rewrite under cancellation. `app/daemon_test.go` covers the daemon loop. A new behaviour gets a test that fails without it.
+`app/spotify/default/stability_test.go` runs the filter against a fake Spotify server (`httptest`) that applies moves, deletes and paging like Spotify: retries (and the non-retried append), token refresh, rotation and the in-place fallback, fatal auth errors, reorder decisions, unavailable entries, interrupted reorders. `app/daemon_test.go` covers the daemon loop. A new behaviour gets a test that fails without it.
 
 ## CI/CD
 
