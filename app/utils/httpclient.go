@@ -45,19 +45,32 @@ func NewTransport(ctx context.Context, opt ...TransportOption) http.RoundTripper
 }
 
 func (t *httpClientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A RoundTripper must not modify the caller's request.
+	req = req.Clone(req.Context())
 	for _, reqTransformer := range t.options.reqTransformers {
 		reqTransformer(req)
 	}
 	// Logging at the end to have the final URL
 	if t.options.log != nil {
-		t.options.log.Logger.Log(t.options.logLevel, "http request", zap.String("method", req.Method), zap.String("url", req.URL.String()), zap.Any("headers", req.Header))
+		t.options.log.Logger.Log(t.options.logLevel, "http request", zap.String("method", req.Method), zap.String("url", req.URL.String()), zap.Any("headers", redactHeaders(req.Header)))
 	}
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
 		return resp, err
 	}
 	if t.options.log != nil {
-		t.options.log.Logger.Log(t.options.logLevel, "http response", zap.String("status", resp.Status), zap.String("url", req.URL.String()), zap.Int("status", resp.StatusCode))
+		t.options.log.Logger.Log(t.options.logLevel, "http response", zap.String("status", resp.Status), zap.String("url", req.URL.String()), zap.Int("status_code", resp.StatusCode))
 	}
 	return resp, err
+}
+
+// redactHeaders returns a copy of h without credentials, fit for logs.
+func redactHeaders(h http.Header) http.Header {
+	ret := h.Clone()
+	for _, k := range []string{"Authorization", "Cookie", "Set-Cookie"} {
+		if ret.Get(k) != "" {
+			ret.Set(k, "REDACTED")
+		}
+	}
+	return ret
 }
