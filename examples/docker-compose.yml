@@ -6,6 +6,8 @@ services:
     pull_policy: always
     container_name: spotify-tools-grosses-tetes-filters
     restart: unless-stopped
+    # Lets a playlist rewrite in progress finish on `docker stop`.
+    stop_grace_period: 2m
     environment:
       - SPOTIFY_TOOLS_CLIENT_ID
       - SPOTIFY_TOOLS_CLIENT_SECRET

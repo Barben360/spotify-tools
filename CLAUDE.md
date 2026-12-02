@@ -18,14 +18,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 │   ├── handlers.go                  # Per-command handler functions (delegates to app layer)
 │   └── utils.go                     # Config file/JSON loading helper
 ├── app/
-│   ├── app.go                       # App struct, constructor, public API methods
+│   ├── app.go                       # App struct, constructor, public API methods, daemon loop
 │   ├── models.go                    # AppConfig struct and internal features aggregation
 │   ├── spotify/
 │   │   ├── spotify.go              # Spotifier interface (composed of sub-interfaces)
-│   │   ├── models.go               # Domain models: Playlist, Show, Item, PlaylistFilterConfig, etc.
+│   │   ├── models.go               # Domain models: Playlist, Show, Item, PlaylistFilterConfig (+ Validate), etc.
+│   │   ├── errors.go               # Fatal errors (ErrReauthRequired, ErrInvalidClientCredentials, IsFatal)
 │   │   └── default/
 │   │       ├── spotify.go          # Spotify struct, constructor, token caching from disk
-│   │       ├── auth.go             # OAuth2 flow: Login, Logout, AuthStatus, token refresh, local callback server
+│   │       ├── auth.go             # OAuth2 flow: Login, Logout, AuthStatus, token refresh, authExec, local callback server
+│   │       ├── retry.go            # Retry policy for transient Spotify failures
+│   │       ├── errors.go           # APIError: failed call named after its operation
 │   │       ├── playlist.go         # Playlist CRUD + filter/reorder logic
 │   │       ├── show.go             # Show/episode fetching with pagination
 │   │       └── spotifyclient/      # Auto-generated OpenAPI client (do not edit manually)
@@ -60,8 +63,10 @@ main.go
 
 - **Interface-driven**: `spotify.Spotifier` is an interface composed of `SpotifiyAuther`, `SpotifyPlaylister`, and `SpotifyShower`. The CLI and app layers depend only on the interface, not the concrete implementation.
 - **Context propagation**: The logger is stored in and retrieved from `context.Context` via `logger.ToContext` / `logger.FromContext`.
-- **Token caching on disk**: Access and refresh tokens are persisted to `/tmp/.spotify-tools-cache.json` to avoid re-authorization on every run.
-- **Auto-retry on 401**: `authExec` in `app/spotify/default/auth.go` wraps all API calls with automatic token refresh on unauthorized responses.
+- **Token caching on disk**: Access and refresh tokens are persisted to `/tmp/.spotify-tools-cache.json` (or `--config-cache-file`) to avoid re-authorization on every run.
+- **Retries**: `authExec` in `app/spotify/default/auth.go` wraps every API call: transient failures (network errors and timeouts, `429` honouring `Retry-After` up to 2 min, `500/502/503/504`) are retried with exponential backoff and jitter (`retry.go`, 5 attempts), and a `401` refreshes the access token once. Errors are `*APIError`, named after the operation (`get playlist <id>: 503 Service Unavailable: <Spotify message>`).
+- **Token persistence**: every token refresh rewrites the cache file atomically with mode 0600, keeping the new refresh token when Spotify rotates it, so a restart never needs a re-login.
+- **Fatal errors**: `spotify.ErrReauthRequired` (no refresh token, or `invalid_grant`) and `spotify.ErrInvalidClientCredentials` (`invalid_client`); `spotify.IsFatal` tells them apart from errors a later run can fix.
 - **Pagination**: Both playlist and show fetching loop over paginated API responses transparently.
 
 ## Available Commands
@@ -95,6 +100,8 @@ main.go
 | `--daemon` | `false` | Run repeatedly on a timer |
 | `-p / --period` | `1h` | Interval between runs in daemon mode |
 
+Daemon mode (`app.RunPlaylistFiltersDaemon`): the config is validated at startup (exit 1 on error). A failed target is logged and the other targets still run; a failed run is retried at the next period. Only a fatal error (authorization lost) ends the process, with exit 1, so a restart loop signals it. SIGTERM/SIGINT stops at once between runs, aborts reads in flight, and lets a playlist rewrite in flight finish (a second signal forces exit 130): give the container a stop grace period of about 2 minutes.
+
 ## filter-playlists Config Schema
 
 The config is a JSON array of `PlaylistFilterConfig` objects:
@@ -126,7 +133,8 @@ Filter behaviour:
 1. Items already present in the target playlist are skipped (idempotent).
 2. Items that do not match `item_name_regexp` are skipped.
 3. Items outside `[min_duration, max_duration]` are skipped.
-4. Surviving items are appended to the target playlist, then the entire playlist is reordered according to `order_by`.
+4. Surviving items are appended to the target playlist (an item found by two sources once).
+5. The playlist is deduplicated and sorted by `order_by` (stable sort: equal dates keep their order); it is rewritten only when that differs from its current content. A rewrite (PUT of the first 100 items, then POSTs) ignores cancellation, since stopping halfway would leave the playlist truncated.
 
 ## Development Setup
 
@@ -176,13 +184,17 @@ export SPOTIFY_TOOLS_CLIENT_SECRET=<secret>
 
 ### Testing
 
-There are no automated tests in this repository. Verify changes manually using the VS Code launch configurations in `.vscode/launch.json` or by running the binary directly.
+```sh
+go test -race $(go list ./... | grep -v /spotifyclient)
+```
+
+`app/spotify/default/stability_test.go` runs the filter against a fake Spotify server (`httptest`): retries, token refresh and rotation, fatal auth errors, rewrite decisions, rewrite under cancellation. `app/daemon_test.go` covers the daemon loop. A new behaviour gets a test that fails without it.
 
 ## CI/CD
 
 Two GitHub Actions workflows are defined in `.github/workflows/`:
 
-- **`ci.yml`**: Runs `go build ./...` on every push and pull request to any branch.
+- **`ci.yml`**: On every push and pull request: `go build`, `gofmt` (generated client excluded), `go vet` and `go test -race`.
 - **`docker.yml`**: Builds and pushes a multi-platform (`linux/amd64`, `linux/arm64`) Docker image to `ghcr.io/barben360/spotify-tools`. Triggered manually (tags with short commit SHA) or automatically on a GitHub Release (tags with the release tag and `latest`).
 
 ## Docker
@@ -243,7 +255,7 @@ This re-runs the generator and automatically applies `assets/patches/0001-Make-o
 - **Validation**: Struct validation uses `github.com/go-playground/validator/v10` tags (`validate:"required"`, `validate:"omitempty"`, etc.).
 - **Logging**: Always retrieve the logger from context (`logger.FromContext(ctx)`). Never create a new logger inside a function — propagate it via context.
 - **No global state**: All state lives on the `Spotify` struct, protected by `authLock` for token operations.
-- **Exit codes**: `main.go` checks for `app.ExitCodeError` to exit with a specific code. Currently used by `auth status` (exits 2 when unauthenticated). Regular errors exit 1. `SilenceErrors: true` is set on the root command so `main.go` owns all error printing.
+- **Exit codes**: `main.go` checks for `app.ExitCodeError` to exit with a specific code. Currently used by `auth status` (exits 2 when unauthenticated). Regular errors exit 1; a forced shutdown (second signal) exits 130. `SilenceErrors: true` is set on the root command so `main.go` owns all error printing.
 - **Batch size**: Spotify API calls that mutate playlists use a batch size of 100 items (API limit).
-- **Token storage**: Tokens are written to `/tmp/.spotify-tools-cache.json` (plaintext) by default; override the path with `--config-cache-file` or `SPOTIFY_TOOLS_CACHE_FILE`. Using Docker is recommended to limit exposure.
+- **Token storage**: Tokens are written to `/tmp/.spotify-tools-cache.json` (plaintext, mode 0600, atomic rewrite) by default; override the path with `--config-cache-file` or `SPOTIFY_TOOLS_CACHE_FILE`. Using Docker is recommended to limit exposure.
 - **Version injection**: The binary version is set at build time via `-ldflags "-X github.com/Barben360/spotify-tools/cli.version=<version>"`.
