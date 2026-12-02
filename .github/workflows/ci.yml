@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    name: Build
+    name: Build and test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -22,3 +22,14 @@ jobs:
 
       - name: Build
         run: go build ./...
+
+      - name: Format
+        run: |
+          unformatted=$(gofmt -l $(git ls-files '*.go' | grep -v '^app/spotify/default/spotifyclient/'))
+          if [ -n "$unformatted" ]; then echo "Not gofmt-ed:"; echo "$unformatted"; exit 1; fi
+
+      - name: Vet
+        run: go vet $(go list ./... | grep -v /spotifyclient)
+
+      - name: Test
+        run: go test -race $(go list ./... | grep -v /spotifyclient)
