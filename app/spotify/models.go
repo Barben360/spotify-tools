@@ -2,7 +2,12 @@ package spotify
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"regexp"
 	"time"
+
+	"github.com/go-playground/validator/v10"
 )
 
 type PlaylistFilterConfigSlice []*PlaylistFilterConfig
@@ -16,6 +21,64 @@ type PlaylistFilterConfig struct {
 	OrderBy                          PlaylistOrder `json:"order_by" validate:"omitempty,oneof=added_at release_date"`
 	AddLatestUpdateDateToDescription bool          `json:"add_latest_update_date_to_description" validate:"-"`
 	LatestUpdateDateLocation         string        `json:"latest_update_date_location" validate:"-"`
+}
+
+// Validate checks every target, so that a config error stops the program at
+// startup instead of failing each run.
+func (s PlaylistFilterConfigSlice) Validate() error {
+	if len(s) == 0 {
+		return errors.New("no playlist filter configured")
+	}
+	errs := []error{}
+	for i, cfg := range s {
+		if err := cfg.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("playlist filter #%d: %w", i, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Validate checks the required fields, that each source names exactly one
+// playlist or show, that regexps compile and that the location exists.
+func (c *PlaylistFilterConfig) Validate() error {
+	if c == nil {
+		return errors.New("empty playlist filter")
+	}
+	if err := validator.New().Struct(c); err != nil {
+		var validationErrors validator.ValidationErrors
+		if errors.As(err, &validationErrors) {
+			errs := make([]error, len(validationErrors))
+			for i, validationError := range validationErrors {
+				errs[i] = validationError
+			}
+			return errors.Join(errs...)
+		}
+		return err
+	}
+	for _, src := range c.Sources {
+		if src.PlaylistID != "" && src.ShowID != "" {
+			return fmt.Errorf("source sets both playlist_id %q and show_id %q: set only one", src.PlaylistID, src.ShowID)
+		}
+		if _, err := src.Filters.Regexp(); err != nil {
+			return err
+		}
+	}
+	if _, err := c.Location(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Location is where the latest update date is written in (UTC by default).
+func (c *PlaylistFilterConfig) Location() (*time.Location, error) {
+	if c.LatestUpdateDateLocation == "" {
+		return time.UTC, nil
+	}
+	location, err := time.LoadLocation(c.LatestUpdateDateLocation)
+	if err != nil {
+		return nil, fmt.Errorf("invalid location %q: %w", c.LatestUpdateDateLocation, err)
+	}
+	return location, nil
 }
 
 type PlaylistOrder string
@@ -35,6 +98,18 @@ type PlaylistFilters struct {
 	ItemNameRegexp string `json:"item_name_regexp" validate:"omitempty"`
 	MinDuration    int64  `json:"min_duration" validate:"omitempty"`
 	MaxDuration    int64  `json:"max_duration" validate:"omitempty"`
+}
+
+// Regexp compiles ItemNameRegexp; nil when no regexp is set.
+func (f *PlaylistFilters) Regexp() (*regexp.Regexp, error) {
+	if f.ItemNameRegexp == "" {
+		return nil, nil
+	}
+	re, err := regexp.Compile(f.ItemNameRegexp)
+	if err != nil {
+		return nil, fmt.Errorf("invalid regexp %q: %w", f.ItemNameRegexp, err)
+	}
+	return re, nil
 }
 
 type Playlist struct {

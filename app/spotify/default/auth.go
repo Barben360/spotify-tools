@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Barben360/spotify-tools/app/services/logger"
+	"github.com/Barben360/spotify-tools/app/spotify"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
@@ -23,8 +24,18 @@ import (
 // Login forces a new OAuth authorization flow, clearing any existing tokens first.
 func (s *Spotify) Login(ctx context.Context) error {
 	s.Logout(ctx)
-	_, err := s.GetNewUserToken(ctx)
-	return err
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	code, err := s.requestAuthorizationCode(ctx)
+	if err != nil {
+		return err
+	}
+	logger.FromContext(ctx).Debug("got authorization code, requesting token")
+	if err := s.requestToken(ctx, code); err != nil {
+		return err
+	}
+	s.saveTokensLocked(ctx)
+	return nil
 }
 
 // Logout removes all tokens from memory and the cache file.
@@ -60,45 +71,14 @@ func (s *Spotify) AuthStatus(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// GetNewUserToken returns a new user token, using the refresh token if present
-// or running the full authorization flow otherwise.
-func (s *Spotify) GetNewUserToken(ctx context.Context) (string, error) {
+// refreshAccessToken gets a new access token with the refresh token.
+func (s *Spotify) refreshAccessToken(ctx context.Context) error {
 	s.authLock.Lock()
 	defer s.authLock.Unlock()
-	if s.refreshToken != "" {
-		logger.FromContext(ctx).Debug("refreshing token")
-		err := s.requestTokenRefresh(ctx)
-		if err != nil {
-			return "", err
-		}
-		return s.accessToken, nil
+	if s.refreshToken == "" {
+		return spotify.ErrReauthRequired
 	}
-	logger.FromContext(ctx).Debug("no refresh token, doing authorization flow")
-	code, err := s.requestAuthorizationCode(ctx)
-	if err != nil {
-		return "", err
-	}
-	logger.FromContext(ctx).Debug("got authorization code, requesting token")
-	err = s.requestToken(ctx, code)
-	if err != nil {
-		return "", err
-	}
-	// Writing config file
-	f, err := os.Create(s.configCacheFilePath)
-	if err != nil {
-		logger.FromContext(ctx).Error("failed to create or truncate cache config file, skipping", zap.Error(err))
-	} else {
-		err := json.NewEncoder(f).Encode(spotifyConfig{
-			Auth: authConfig{
-				AccessToken:  s.accessToken,
-				RefreshToken: s.refreshToken,
-			},
-		})
-		if err != nil {
-			logger.FromContext(ctx).Error("failed to write cache config file, skipping", zap.Error(err))
-		}
-	}
-	return s.accessToken, nil
+	return s.requestTokenRefresh(ctx)
 }
 
 func (s *Spotify) requestAuthorizationCode(ctx context.Context) (string, error) {
@@ -219,156 +199,144 @@ type spotifyRequestTokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
+// requestToken exchanges an authorization code for tokens. The caller holds authLock.
 func (s *Spotify) requestToken(ctx context.Context, authorizationCode string) error {
 	logger.FromContext(ctx).Info("requesting access and refresh tokens")
-	// create request body
 	data := url.Values{}
 	data.Set("grant_type", "authorization_code")
 	data.Set("code", authorizationCode)
 	data.Set("redirect_uri", s.redirectURI)
-
-	// create request
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://accounts.spotify.com/api/token", strings.NewReader(data.Encode()))
+	tokenResponse, err := s.postToken(ctx, data)
 	if err != nil {
-		return fmt.Errorf("could not create request: %w", err)
+		return err
 	}
-
-	// add headers
-	req.Header.Set("Authorization", s.authHeader)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	// send request
-	resp, err := s.httpAuthClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("could not send request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// read response body
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("could not read response body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		logger.FromContext(ctx).Error("got response body", zap.String("body", string(respBody)))
-		return fmt.Errorf("unexpected response status: %s", resp.Status)
-	}
-
-	// parse response body
-	var tokenResponse spotifyRequestTokenResponse
-	err = json.Unmarshal(respBody, &tokenResponse)
-	if err != nil {
-		return fmt.Errorf("could not parse response body: %w", err)
-	}
-
-	logger.FromContext(ctx).Debug("got token response",
-		zap.String("token-type", tokenResponse.TokenType),
-		zap.Int("expires-in", tokenResponse.ExpiresIn),
-		zap.String("scope", tokenResponse.Scope),
-	)
-
-	// Checking that access and refresh tokens are present
 	if tokenResponse.AccessToken == "" {
 		return errors.New("access token is empty")
 	}
-	s.accessToken = tokenResponse.AccessToken
 	if tokenResponse.RefreshToken == "" {
 		return errors.New("refresh token is empty")
 	}
+	s.accessToken = tokenResponse.AccessToken
 	s.refreshToken = tokenResponse.RefreshToken
 	logger.FromContext(ctx).Info("got access and refresh tokens")
 	return nil
 }
 
+// requestTokenRefresh gets a new access token and persists the tokens,
+// keeping the new refresh token when Spotify rotates it. The caller holds
+// authLock.
 func (s *Spotify) requestTokenRefresh(ctx context.Context) error {
 	logger.FromContext(ctx).Info("refreshing access token")
-	// create request body
 	data := url.Values{}
 	data.Set("grant_type", "refresh_token")
 	data.Set("refresh_token", s.refreshToken)
-
-	// create request
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://accounts.spotify.com/api/token", strings.NewReader(data.Encode()))
+	tokenResponse, err := s.postToken(ctx, data)
 	if err != nil {
-		return fmt.Errorf("could not create request: %w", err)
+		return err
 	}
+	if tokenResponse.AccessToken == "" {
+		return errors.New("refresh access token: access token is empty")
+	}
+	s.accessToken = tokenResponse.AccessToken
+	if tokenResponse.RefreshToken != "" && tokenResponse.RefreshToken != s.refreshToken {
+		logger.FromContext(ctx).Info("Spotify rotated the refresh token")
+		s.refreshToken = tokenResponse.RefreshToken
+	}
+	s.saveTokensLocked(ctx)
+	logger.FromContext(ctx).Info("got new access token")
+	return nil
+}
 
-	// add headers
-	req.Header.Set("Authorization", s.authHeader)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	// send request
-	resp, err := s.httpAuthClient.Do(req)
+// postToken calls the token endpoint, retrying transient failures. A revoked
+// refresh token or rejected client credentials come back as the fatal errors
+// of the spotify package.
+func (s *Spotify) postToken(ctx context.Context, data url.Values) (*spotifyRequestTokenResponse, error) {
+	var respBody []byte
+	resp, err := s.doWithRetry(ctx, func(ctx context.Context) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL, strings.NewReader(data.Encode()))
+		if err != nil {
+			return nil, fmt.Errorf("could not create request: %w", err)
+		}
+		req.Header.Set("Authorization", s.authHeader)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := s.httpAuthClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		respBody, err = io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("could not read response body: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return resp, fmt.Errorf("unexpected response status: %s", resp.Status)
+		}
+		return resp, nil
+	})
 	if err != nil {
-		return fmt.Errorf("could not send request: %w", err)
+		if resp != nil {
+			return nil, tokenError(resp, respBody, err)
+		}
+		return nil, fmt.Errorf("token request: %w", err)
 	}
-	defer resp.Body.Close()
-
-	// read response body
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("could not read response body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		logger.FromContext(ctx).Error("got response body", zap.String("body", string(respBody)))
-		return fmt.Errorf("unexpected response status: %s", resp.Status)
-	}
-
-	// parse response body
 	var tokenResponse spotifyRequestTokenResponse
-	err = json.Unmarshal(respBody, &tokenResponse)
-	if err != nil {
-		return fmt.Errorf("could not parse response body: %w", err)
+	if err := json.Unmarshal(respBody, &tokenResponse); err != nil {
+		return nil, fmt.Errorf("could not parse token response body: %w", err)
 	}
-
 	logger.FromContext(ctx).Debug("got token response",
 		zap.String("token-type", tokenResponse.TokenType),
 		zap.Int("expires-in", tokenResponse.ExpiresIn),
 		zap.String("scope", tokenResponse.Scope),
 	)
-
-	// Checking that access token is present
-	if tokenResponse.AccessToken == "" {
-		return errors.New("access token is empty")
-	}
-	s.accessToken = tokenResponse.AccessToken
-	logger.FromContext(ctx).Info("got new access token")
-	return nil
+	return &tokenResponse, nil
 }
 
-func (s *Spotify) authExec(ctx context.Context, handler func(ctx context.Context) (*http.Response, error)) (*http.Response, error) {
-	gotNewAccessToken := false
-	if s.accessToken == "" {
-		s.authLock.Lock()
-		hasRefreshToken := s.refreshToken != ""
-		s.authLock.Unlock()
-		if !hasRefreshToken {
-			return nil, errors.New("not authenticated: run 'spotify-tools auth login' to log in")
-		}
-		if _, err := s.GetNewUserToken(ctx); err != nil {
-			return nil, err
-		}
-		gotNewAccessToken = true
+// tokenError maps an OAuth error answer ({"error": "invalid_grant",
+// "error_description": "..."}) to an error.
+func tokenError(resp *http.Response, body []byte, err error) error {
+	var payload struct {
+		Error            string `json:"error"`
+		ErrorDescription string `json:"error_description"`
 	}
-	httpResp, err := handler(ctx)
-	if err == nil {
-		return httpResp, nil
+	_ = json.Unmarshal(body, &payload)
+	detail := payload.Error
+	if payload.ErrorDescription != "" {
+		detail += ": " + payload.ErrorDescription
 	}
-	if gotNewAccessToken {
-		// No need to retry if we already got a new access token
-		return httpResp, err
+	switch payload.Error {
+	case "invalid_grant":
+		return fmt.Errorf("%w (%s)", spotify.ErrReauthRequired, detail)
+	case "invalid_client":
+		return fmt.Errorf("%w (%s)", spotify.ErrInvalidClientCredentials, detail)
 	}
+	if detail != "" {
+		return fmt.Errorf("token request: %s: %s", resp.Status, detail)
+	}
+	return fmt.Errorf("token request: %w", err)
+}
 
-	if httpResp == nil {
-		return nil, fmt.Errorf("unexpected error: %w", err)
+// authExec runs an API call named op: it retries transient failures, and
+// refreshes the access token once on 401. Errors are *APIError, or a fatal
+// error of the spotify package when the authorization is gone.
+func (s *Spotify) authExec(ctx context.Context, op string, handler func(ctx context.Context) (*http.Response, error)) (*http.Response, error) {
+	refreshed := false
+	if s.getAccessToken() == "" {
+		if err := s.refreshAccessToken(ctx); err != nil {
+			return nil, fmt.Errorf("%s: %w", op, err)
+		}
+		refreshed = true
 	}
-	if httpResp.StatusCode == http.StatusUnauthorized {
+	httpResp, err := s.doWithRetry(ctx, handler)
+	if err != nil && !refreshed && httpResp != nil && httpResp.StatusCode == http.StatusUnauthorized {
 		logger.FromContext(ctx).Info("got unauthorized error, trying to refresh access token")
-		if _, err := s.GetNewUserToken(ctx); err != nil {
-			return httpResp, err
+		if err := s.refreshAccessToken(ctx); err != nil {
+			return httpResp, fmt.Errorf("%s: %w", op, err)
 		}
 		logger.FromContext(ctx).Info("retrying request with new access token")
-		httpResp, err = handler(ctx)
+		httpResp, err = s.doWithRetry(ctx, handler)
 	}
-	return httpResp, err
+	if err != nil {
+		return httpResp, newAPIError(op, httpResp, err)
+	}
+	return httpResp, nil
 }
