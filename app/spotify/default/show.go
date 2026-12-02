@@ -12,7 +12,7 @@ import (
 
 func (s *Spotify) GetShow(ctx context.Context, showID string) (*spotify.Show, error) {
 	var resp *spotifyclient.ShowObject
-	if _, err := s.authExec(ctx, fmt.Sprintf("get show %s", showID), func(ctx context.Context) (*http.Response, error) {
+	if _, err := s.authExec(ctx, fmt.Sprintf("get show %s", showID), idempotent, func(ctx context.Context) (*http.Response, error) {
 		var err error
 		var httpResp *http.Response
 		resp, httpResp, err = s.httpOpenAPIClient.ShowsApi.GetAShow(ctx, showID).Execute()
@@ -38,7 +38,7 @@ func (s *Spotify) GetShow(ctx context.Context, showID string) (*spotify.Show, er
 	for next != "" {
 		var resp *spotifyclient.PagingSimplifiedEpisodeObject
 		pageOffset := offset + limit
-		if _, err := s.authExec(ctx, fmt.Sprintf("get episodes of show %s at offset %d", showID, pageOffset), func(ctx context.Context) (*http.Response, error) {
+		if _, err := s.authExec(ctx, fmt.Sprintf("get episodes of show %s at offset %d", showID, pageOffset), idempotent, func(ctx context.Context) (*http.Response, error) {
 			var err error
 			var httpResp *http.Response
 			resp, httpResp, err = s.httpOpenAPIClient.ShowsApi.GetAShowsEpisodes(ctx, showID).Offset(pageOffset).Limit(limit).Execute()

@@ -3,7 +3,9 @@ package spotifydefault
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -31,19 +33,32 @@ var defaultRetryPolicy = retryPolicy{
 	maxRetryAfter: 2 * time.Minute,
 }
 
+// callKind says whether repeating a call after an ambiguous failure (no
+// answer, or a 5xx: Spotify may have applied it) is harmless.
+type callKind int
+
+const (
+	// idempotent calls (reads, replacing a value, moving an item) are
+	// retried on every transient failure.
+	idempotent callKind = iota
+	// nonIdempotent calls (appending items) are retried only on 429, which
+	// Spotify answers without applying the call: a retry after a timeout
+	// could add the items twice. The next run adds what is missing.
+	nonIdempotent
+)
+
 // retryDelay tells whether the failed attempt number attempt (from 1) is
 // worth retrying, and after how long.
-func (p retryPolicy) retryDelay(ctx context.Context, attempt int, resp *http.Response, err error) (time.Duration, bool) {
+func (p retryPolicy) retryDelay(ctx context.Context, kind callKind, attempt int, resp *http.Response, err error) (time.Duration, bool) {
 	if ctx.Err() != nil {
 		return 0, false
 	}
+	if isNetworkError(err) {
+		// Connection refused or reset, DNS failure, timeout, body cut short.
+		return p.backoff(attempt), kind == idempotent
+	}
 	if resp == nil {
-		// http.Client.Do fails with *url.Error: connection refused or reset,
-		// DNS failure, timeout. Anything else is a local bug: not retried.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			return p.backoff(attempt), true
-		}
+		// Anything else without an answer is a local bug: not retried.
 		return 0, false
 	}
 	switch resp.StatusCode {
@@ -56,9 +71,15 @@ func (p retryPolicy) retryDelay(ctx context.Context, attempt int, resp *http.Res
 		}
 		return p.backoff(attempt), true
 	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return p.backoff(attempt), true
+		return p.backoff(attempt), kind == idempotent
 	}
 	return 0, false
+}
+
+func isNetworkError(err error) bool {
+	var urlErr *url.Error
+	var netErr net.Error
+	return errors.As(err, &urlErr) || errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // backoff doubles from baseDelay up to maxDelay, with jitter on the upper half
@@ -102,7 +123,7 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 // doWithRetry runs call until it succeeds, fails for good or the policy gives
 // up. call must build a new request each time.
-func (s *Spotify) doWithRetry(ctx context.Context, call func(ctx context.Context) (*http.Response, error)) (*http.Response, error) {
+func (s *Spotify) doWithRetry(ctx context.Context, kind callKind, call func(ctx context.Context) (*http.Response, error)) (*http.Response, error) {
 	for attempt := 1; ; attempt++ {
 		resp, err := call(ctx)
 		if err == nil {
@@ -111,7 +132,7 @@ func (s *Spotify) doWithRetry(ctx context.Context, call func(ctx context.Context
 		if attempt >= s.retry.maxAttempts {
 			return resp, err
 		}
-		delay, ok := s.retry.retryDelay(ctx, attempt, resp, err)
+		delay, ok := s.retry.retryDelay(ctx, kind, attempt, resp, err)
 		if !ok {
 			return resp, err
 		}

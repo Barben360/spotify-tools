@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -23,8 +24,11 @@ import (
 type fakeSpotify struct {
 	t  *testing.T
 	mu sync.Mutex
-	// target playlist content, as episode IDs
+	// target playlist content, as episode IDs; "" is an unavailable entry
+	// (Spotify sends "track": null)
 	playlist []string
+	// page size of the target playlist (default: everything in one page)
+	pageSize int
 	// show episodes: ID → release date
 	showEpisodes []string
 	releaseDates map[string]string
@@ -37,8 +41,8 @@ type fakeSpotify struct {
 	// token endpoint
 	validAccessToken string
 	tokenHandler     func(w http.ResponseWriter, r *http.Request)
-	// called when the playlist content is replaced (PUT)
-	onReplace func()
+	// called after each move
+	onMove func()
 }
 
 func (f *fakeSpotify) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,13 +70,33 @@ func (f *fakeSpotify) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch key {
-	case "GET /playlists/target":
-		items := []string{}
-		for _, id := range f.playlist {
-			items = append(items, fmt.Sprintf(`{"added_at":"2026-01-01T00:00:00Z","track":%s}`, f.episodeJSON(id, true)))
+	case "GET /playlists/target", "GET /playlists/target/tracks":
+		offset, limit := 0, f.pageSize
+		if limit == 0 {
+			limit = max(len(f.playlist), 1)
 		}
-		writeJSON(w, http.StatusOK, fmt.Sprintf(`{"id":"target","name":"Target","description":"Desc","tracks":{"items":[%s],"total":%d,"offset":0,"limit":%d,"next":null}}`,
-			strings.Join(items, ","), len(items), max(len(items), 1)))
+		if key == "GET /playlists/target/tracks" {
+			fmt.Sscan(r.URL.Query().Get("offset"), &offset)
+			fmt.Sscan(r.URL.Query().Get("limit"), &limit)
+		}
+		end := min(offset+limit, len(f.playlist))
+		items := []string{}
+		for _, id := range f.playlist[offset:end] {
+			track := "null"
+			if id != "" {
+				track = f.episodeJSON(id, true)
+			}
+			items = append(items, fmt.Sprintf(`{"added_at":"2026-01-01T00:00:00Z","track":%s}`, track))
+		}
+		next := "null"
+		if end < len(f.playlist) {
+			next = `"https://api.spotify.com/v1/playlists/target/tracks?offset=next"`
+		}
+		page := fmt.Sprintf(`{"items":[%s],"total":%d,"offset":%d,"limit":%d,"next":%s}`, strings.Join(items, ","), len(f.playlist), offset, limit, next)
+		if key == "GET /playlists/target" {
+			page = fmt.Sprintf(`{"id":"target","name":"Target","description":"Desc","tracks":%s}`, page)
+		}
+		writeJSON(w, http.StatusOK, page)
 	case "GET /shows/show":
 		items := []string{}
 		for _, id := range f.showEpisodes {
@@ -80,27 +104,59 @@ func (f *fakeSpotify) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, fmt.Sprintf(`{"id":"show","name":"Show","description":"","episodes":{"items":[%s],"total":%d,"offset":0,"limit":50,"next":null}}`,
 			strings.Join(items, ","), len(items)))
-	case "POST /playlists/target/tracks", "PUT /playlists/target/tracks":
+	case "POST /playlists/target/tracks", "PUT /playlists/target/tracks", "DELETE /playlists/target/tracks":
 		var body struct {
-			URIs []string `json:"uris"`
+			URIs         []string `json:"uris"`
+			RangeStart   *int     `json:"range_start"`
+			InsertBefore *int     `json:"insert_before"`
+			RangeLength  *int     `json:"range_length"`
+			Tracks       []struct {
+				URI string `json:"uri"`
+			} `json:"tracks"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			f.t.Errorf("bad body: %v", err)
 		}
-		ids := []string{}
-		for _, uri := range body.URIs {
-			ids = append(ids, strings.TrimPrefix(uri, "spotify:episode:"))
-		}
-		f.writes = append(f.writes, r.Method+" "+strings.Join(ids, ","))
-		if r.Method == http.MethodPut {
-			f.playlist = ids
-			if f.onReplace != nil {
-				f.onReplace()
+		ids := func(uris []string) []string {
+			ret := []string{}
+			for _, uri := range uris {
+				ret = append(ret, strings.TrimPrefix(uri, "spotify:episode:"))
 			}
-		} else {
-			f.playlist = append(f.playlist, ids...)
+			return ret
 		}
-		writeJSON(w, http.StatusCreated, `{"snapshot_id":"s"}`)
+		switch {
+		case r.Method == http.MethodPost:
+			added := ids(body.URIs)
+			f.writes = append(f.writes, "POST "+strings.Join(added, ","))
+			f.playlist = append(f.playlist, added...)
+		case r.Method == http.MethodDelete:
+			uris := []string{}
+			for _, t := range body.Tracks {
+				uris = append(uris, t.URI)
+			}
+			removed := ids(uris)
+			f.writes = append(f.writes, "DELETE "+strings.Join(removed, ","))
+			f.playlist = slices.DeleteFunc(f.playlist, func(id string) bool { return slices.Contains(removed, id) })
+		case body.RangeStart != nil:
+			from, to := *body.RangeStart, *body.InsertBefore
+			if body.RangeLength != nil && *body.RangeLength != 1 {
+				f.t.Errorf("range_length %d, want 1", *body.RangeLength)
+			}
+			f.writes = append(f.writes, fmt.Sprintf("MOVE %d->%d", from, to))
+			moved := f.playlist[from]
+			f.playlist = slices.Delete(f.playlist, from, from+1)
+			if to > from {
+				to--
+			}
+			f.playlist = slices.Insert(f.playlist, to, moved)
+			if f.onMove != nil {
+				f.onMove()
+			}
+		default:
+			f.writes = append(f.writes, "PUT "+strings.Join(ids(body.URIs), ","))
+			f.playlist = ids(body.URIs)
+		}
+		writeJSON(w, http.StatusOK, `{"snapshot_id":"s"}`)
 	case "PUT /playlists/target":
 		w.WriteHeader(http.StatusOK)
 	default:
@@ -136,6 +192,19 @@ func closeConnection(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		conn.Close()
 	}
+}
+
+// truncatedBody sends the headers and part of the body, then closes the
+// connection: reading the body fails (unexpected EOF). Go's transport does
+// not retry that by itself, unlike a connection closed before any answer.
+func truncatedBody(w http.ResponseWriter, r *http.Request) {
+	conn, buf, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"id\":")
+	_ = buf.Flush()
 }
 
 type testEnv struct {
@@ -207,7 +276,7 @@ func TestTransientErrorsAreRetried(t *testing.T) {
 		status(http.StatusBadGateway, "<html>bad gateway</html>"),
 	}
 	env.fake.failures["GET /shows/show"] = []func(http.ResponseWriter, *http.Request){
-		closeConnection,
+		truncatedBody,
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "7")
 			writeJSON(w, http.StatusTooManyRequests, `{"error":{"status":429,"message":"API rate limit exceeded"}}`)
@@ -362,7 +431,7 @@ func TestPlaylistInOrderIsNotRewritten(t *testing.T) {
 	}
 }
 
-func TestPlaylistOutOfOrderOrDuplicatedIsRewritten(t *testing.T) {
+func TestOutOfOrderAndDuplicatedPlaylistIsFixedWithoutReplacing(t *testing.T) {
 	env := newTestEnv(t, "valid", "refresh")
 	env.fake.releaseDates = map[string]string{"e1": "2026-01-01", "e2": "2026-01-02"}
 	env.fake.playlist = []string{"e2", "e1", "e1"}
@@ -371,8 +440,25 @@ func TestPlaylistOutOfOrderOrDuplicatedIsRewritten(t *testing.T) {
 	if err := env.s.UpdatePlaylistFilter(context.Background(), showFilter()); err != nil {
 		t.Fatalf("UpdatePlaylistFilter: %v", err)
 	}
-	if !slices.Equal(env.fake.writes, []string{"PUT e1,e2"}) {
-		t.Errorf("writes = %v, want one rewrite to e1,e2", env.fake.writes)
+	if !slices.Equal(env.fake.playlist, []string{"e1", "e2"}) {
+		t.Errorf("playlist = %v, want [e1 e2]", env.fake.playlist)
+	}
+	if !slices.Equal(env.fake.writes, []string{"DELETE e1", "POST e1", "MOVE 1->0"}) {
+		t.Errorf("writes = %v, want the duplicate removed, added back once, then one move", env.fake.writes)
+	}
+}
+
+func TestUnavailableEntriesCountInPositions(t *testing.T) {
+	env := newTestEnv(t, "valid", "refresh")
+	env.fake.releaseDates = map[string]string{"e1": "2026-01-01", "e2": "2026-01-02"}
+	env.fake.playlist = []string{"e2", "", "e1"}
+	env.fake.showEpisodes = []string{"e1", "e2"}
+
+	if err := env.s.UpdatePlaylistFilter(context.Background(), showFilter()); err != nil {
+		t.Fatalf("UpdatePlaylistFilter: %v", err)
+	}
+	if !slices.Equal(env.fake.playlist, []string{"e1", "e2", ""}) {
+		t.Errorf("playlist = %q, want e1, e2, then the unavailable entry", env.fake.playlist)
 	}
 }
 
@@ -393,28 +479,87 @@ func TestEqualDatesKeepTheirOrder(t *testing.T) {
 	}
 }
 
-func TestRewriteFinishesWhenCancelled(t *testing.T) {
-	env := newTestEnv(t, "valid", "refresh")
-	// 150 episodes in reverse order: the rewrite is a PUT of 100 then a
-	// POST of 50, and the context is cancelled right after the PUT.
-	for i := 150; i > 0; i-- {
+// reversedPlaylist fills the target with n episodes, newest first.
+func reversedPlaylist(env *testEnv, n int) {
+	for i := n; i > 0; i-- {
 		id := fmt.Sprintf("e%03d", i)
 		env.fake.playlist = append(env.fake.playlist, id)
 		env.fake.releaseDates[id] = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i).Format("2006-01-02")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	env.fake.onReplace = cancel
+}
 
-	_ = env.s.UpdatePlaylistFilter(ctx, &spotify.PlaylistFilterConfig{
+func noSourceFilter() *spotify.PlaylistFilterConfig {
+	return &spotify.PlaylistFilterConfig{
 		TargetPlaylistID: "target",
 		OrderBy:          spotify.PlaylistOrderReleaseDate,
 		Sources:          []*spotify.PlaylistFilterSource{{ShowID: "show", Filters: &spotify.PlaylistFilters{}}},
-	})
-	if ctx.Err() == nil {
-		t.Fatal("the context was not cancelled during the rewrite: the test does not test anything")
+	}
+}
+
+func TestReorderSortsLargePlaylistWithoutReplacing(t *testing.T) {
+	env := newTestEnv(t, "valid", "refresh")
+	reversedPlaylist(env, 150)
+	env.fake.pageSize = 100
+
+	if err := env.s.UpdatePlaylistFilter(context.Background(), noSourceFilter()); err != nil {
+		t.Fatalf("UpdatePlaylistFilter: %v", err)
+	}
+	if got := env.count("GET /playlists/target/tracks"); got != 1 {
+		t.Errorf("second page fetched %d times, want 1", got)
 	}
 	if len(env.fake.playlist) != 150 || env.fake.playlist[0] != "e001" || env.fake.playlist[149] != "e150" {
-		t.Errorf("playlist has %d items (first %s), want all 150 in order", len(env.fake.playlist), env.fake.playlist[0])
+		t.Errorf("playlist has %d items (first %s, last %s), want e001..e150", len(env.fake.playlist), env.fake.playlist[0], env.fake.playlist[len(env.fake.playlist)-1])
+	}
+	for _, w := range env.fake.writes {
+		if !strings.HasPrefix(w, "MOVE ") {
+			t.Fatalf("write %q: want only moves", w)
+		}
+	}
+}
+
+func TestInterruptedReorderLosesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		interrupt func(env *testEnv, cancel context.CancelFunc)
+	}{
+		{"failed move", func(env *testEnv, cancel context.CancelFunc) {
+			moves := 0
+			env.fake.onMove = func() {
+				moves++
+				if moves == 3 {
+					for range 10 {
+						env.fake.failures["PUT /playlists/target/tracks"] = append(env.fake.failures["PUT /playlists/target/tracks"],
+							status(http.StatusServiceUnavailable, ""))
+					}
+				}
+			}
+		}},
+		{"cancelled", func(env *testEnv, cancel context.CancelFunc) {
+			moves := 0
+			env.fake.onMove = func() {
+				moves++
+				if moves == 3 {
+					cancel()
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, "valid", "refresh")
+			reversedPlaylist(env, 150)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tc.interrupt(env, cancel)
+
+			if err := env.s.UpdatePlaylistFilter(ctx, noSourceFilter()); err == nil {
+				t.Fatal("want an error from the interrupted reorder")
+			}
+			got := slices.Clone(env.fake.playlist)
+			slices.Sort(got)
+			if len(got) != 150 || got[0] != "e001" || got[149] != "e150" || len(slices.Compact(got)) != 150 {
+				t.Errorf("playlist has %d distinct items, want all 150", len(slices.Compact(got)))
+			}
+		})
 	}
 }
 
@@ -449,5 +594,135 @@ func TestSortKeepsTheOrderOfEqualDates(t *testing.T) {
 		if prev.ReleaseDateTime.Equal(cur.ReleaseDateTime) && prev.URI > cur.URI {
 			t.Fatalf("items %s and %s with the same date swapped", prev.URI, cur.URI)
 		}
+	}
+}
+
+func TestAppendIsNotRetriedAfterAmbiguousFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(http.ResponseWriter, *http.Request)
+	}{
+		{"503", status(http.StatusServiceUnavailable, "")},
+		{"connection reset", closeConnection},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, "valid", "refresh")
+			env.fake.showEpisodes = []string{"e1"}
+			env.fake.failures["POST /playlists/target/tracks"] = []func(http.ResponseWriter, *http.Request){tc.fail}
+
+			if err := env.s.UpdatePlaylistFilter(context.Background(), showFilter()); err == nil {
+				t.Fatal("want an error")
+			}
+			if got := env.count("POST /playlists/target/tracks"); got != 1 {
+				t.Errorf("append attempts = %d, want 1 (a retry could add the items twice)", got)
+			}
+		})
+	}
+}
+
+func TestAppendIsRetriedOn429(t *testing.T) {
+	env := newTestEnv(t, "valid", "refresh")
+	env.fake.showEpisodes = []string{"e1"}
+	env.fake.failures["POST /playlists/target/tracks"] = []func(http.ResponseWriter, *http.Request){
+		status(http.StatusTooManyRequests, ""),
+	}
+	if err := env.s.UpdatePlaylistFilter(context.Background(), showFilter()); err != nil {
+		t.Fatalf("UpdatePlaylistFilter: %v", err)
+	}
+	if !slices.Equal(env.fake.playlist, []string{"e1"}) {
+		t.Errorf("playlist = %v, want [e1]", env.fake.playlist)
+	}
+}
+
+func TestAddedAtOrderKeepsNewItemsLast(t *testing.T) {
+	env := newTestEnv(t, "valid", "refresh")
+	// e2 was released before e1 was added, but Spotify dates it now.
+	env.fake.releaseDates = map[string]string{"e1": "2025-12-01", "e2": "2025-06-01"}
+	env.fake.playlist = []string{"e1"}
+	env.fake.showEpisodes = []string{"e1", "e2"}
+	cfg := showFilter()
+	cfg.OrderBy = spotify.PlaylistOrderAddedAt
+
+	if err := env.s.UpdatePlaylistFilter(context.Background(), cfg); err != nil {
+		t.Fatalf("UpdatePlaylistFilter: %v", err)
+	}
+	if !slices.Equal(env.fake.writes, []string{"POST e2"}) {
+		t.Errorf("writes = %v, want only the append of e2", env.fake.writes)
+	}
+}
+
+func TestInvalidClientIsFatal(t *testing.T) {
+	env := newTestEnv(t, "expired", "r1")
+	env.fake.tokenHandler = status(http.StatusBadRequest, `{"error":"invalid_client","error_description":"Invalid client secret"}`)
+
+	err := env.s.UpdatePlaylistFilter(context.Background(), showFilter())
+	if !errors.Is(err, spotify.ErrInvalidClientCredentials) || !spotify.IsFatal(err) {
+		t.Fatalf("err = %v, want ErrInvalidClientCredentials", err)
+	}
+}
+
+func TestTokenEndpointOutageIsRetried(t *testing.T) {
+	env := newTestEnv(t, "expired", "r1")
+	env.fake.showEpisodes = []string{"e1"}
+	env.fake.failures["POST /api/token"] = []func(http.ResponseWriter, *http.Request){
+		status(http.StatusBadGateway, ""), closeConnection,
+	}
+
+	if err := env.s.UpdatePlaylistFilter(context.Background(), showFilter()); err != nil {
+		t.Fatalf("UpdatePlaylistFilter: %v", err)
+	}
+	if got := env.count("POST /api/token"); got != 3 {
+		t.Errorf("token attempts = %d, want 3", got)
+	}
+}
+
+func TestBackoffStopsOnCancel(t *testing.T) {
+	env := newTestEnv(t, "valid", "refresh")
+	env.s.sleep = sleepContext
+	env.s.retry.baseDelay = time.Hour
+	env.s.retry.maxDelay = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env.fake.failures["GET /playlists/target"] = []func(http.ResponseWriter, *http.Request){
+		func(w http.ResponseWriter, r *http.Request) {
+			go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+			writeJSON(w, http.StatusServiceUnavailable, "")
+		},
+	}
+
+	start := time.Now()
+	if err := env.s.UpdatePlaylistFilter(ctx, showFilter()); err == nil {
+		t.Fatal("want an error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("took %s, want the backoff to stop on cancel", elapsed)
+	}
+}
+
+func TestTokenSavedWhenRenameFails(t *testing.T) {
+	// A single file bind-mounted in a container cannot be replaced by a
+	// rename (EBUSY): the cache is then rewritten in place.
+	renameFile = func(string, string) error { return syscall.EBUSY }
+	t.Cleanup(func() { renameFile = os.Rename })
+	env := newTestEnv(t, "expired", "r1")
+	env.fake.showEpisodes = []string{"e1"}
+	if err := os.Chmod(env.cacheFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.fake.tokenHandler = status(http.StatusOK, `{"access_token":"valid","refresh_token":"r2"}`)
+
+	if err := env.s.UpdatePlaylistFilter(context.Background(), showFilter()); err != nil {
+		t.Fatalf("UpdatePlaylistFilter: %v", err)
+	}
+	restarted := newSpotify(context.Background(), "id", "secret", "http://127.0.0.1:8080", 8080, env.cacheFile, endpoints{})
+	if restarted.refreshToken != "r2" {
+		t.Errorf("after restart: refresh=%q, want r2", restarted.refreshToken)
+	}
+	if info, _ := os.Stat(env.cacheFile); info.Mode().Perm() != 0o600 {
+		t.Errorf("cache mode = %v, want 0600", info.Mode().Perm())
+	}
+	entries, _ := os.ReadDir(filepath.Dir(env.cacheFile))
+	if len(entries) != 1 {
+		t.Errorf("cache dir holds %d files, want no temp file left", len(entries))
 	}
 }

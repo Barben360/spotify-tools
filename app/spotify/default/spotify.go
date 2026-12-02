@@ -41,9 +41,6 @@ type Spotify struct {
 	httpOpenAPIClient      *spotifyclient.APIClient
 	retry                  retryPolicy
 	sleep                  func(ctx context.Context, d time.Duration) error
-	// rewriteTimeout bounds a playlist rewrite, which runs to its end even
-	// when the caller's context is cancelled.
-	rewriteTimeout time.Duration
 }
 
 type spotifyConfig struct {
@@ -114,7 +111,6 @@ func newSpotify(
 		tokenURL:            ep.token,
 		retry:               defaultRetryPolicy,
 		sleep:               sleepContext,
-		rewriteTimeout:      2 * time.Minute,
 	}
 
 	spotifyClientConfig := spotifyclient.NewConfiguration()
@@ -172,18 +168,21 @@ func (s *Spotify) saveTokensLocked(ctx context.Context) {
 	}
 }
 
+// renameFile is os.Rename, replaceable by tests.
+var renameFile = os.Rename
+
 // writeFileAtomic replaces path with data: a crash leaves either the old or
-// the new file, never a truncated one.
+// the new file, never a truncated one. When path cannot be replaced by a
+// rename (a single file bind-mounted in a container: EBUSY), it is
+// rewritten in place instead.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
-		return err
+		return writeFileInPlace(path, data, perm)
 	}
 	defer func() {
-		if err != nil {
-			tmp.Close()
-			os.Remove(tmp.Name())
-		}
+		tmp.Close()
+		os.Remove(tmp.Name())
 	}()
 	if err = tmp.Chmod(perm); err != nil {
 		return err
@@ -197,5 +196,28 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) (err error) {
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err = renameFile(tmp.Name(), path); err != nil {
+		return writeFileInPlace(path, data, perm)
+	}
+	return nil
+}
+
+func writeFileInPlace(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }

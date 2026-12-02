@@ -252,7 +252,7 @@ func (s *Spotify) requestTokenRefresh(ctx context.Context) error {
 // of the spotify package.
 func (s *Spotify) postToken(ctx context.Context, data url.Values) (*spotifyRequestTokenResponse, error) {
 	var respBody []byte
-	resp, err := s.doWithRetry(ctx, func(ctx context.Context) (*http.Response, error) {
+	resp, err := s.doWithRetry(ctx, idempotent, func(ctx context.Context) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL, strings.NewReader(data.Encode()))
 		if err != nil {
 			return nil, fmt.Errorf("could not create request: %w", err)
@@ -315,10 +315,11 @@ func tokenError(resp *http.Response, body []byte, err error) error {
 	return fmt.Errorf("token request: %w", err)
 }
 
-// authExec runs an API call named op: it retries transient failures, and
-// refreshes the access token once on 401. Errors are *APIError, or a fatal
-// error of the spotify package when the authorization is gone.
-func (s *Spotify) authExec(ctx context.Context, op string, handler func(ctx context.Context) (*http.Response, error)) (*http.Response, error) {
+// authExec runs an API call named op: it retries transient failures (see
+// callKind), and refreshes the access token once on 401. Errors are
+// *APIError, or a fatal error of the spotify package when the authorization
+// is gone.
+func (s *Spotify) authExec(ctx context.Context, op string, kind callKind, handler func(ctx context.Context) (*http.Response, error)) (*http.Response, error) {
 	refreshed := false
 	if s.getAccessToken() == "" {
 		if err := s.refreshAccessToken(ctx); err != nil {
@@ -326,14 +327,14 @@ func (s *Spotify) authExec(ctx context.Context, op string, handler func(ctx cont
 		}
 		refreshed = true
 	}
-	httpResp, err := s.doWithRetry(ctx, handler)
+	httpResp, err := s.doWithRetry(ctx, kind, handler)
 	if err != nil && !refreshed && httpResp != nil && httpResp.StatusCode == http.StatusUnauthorized {
 		logger.FromContext(ctx).Info("got unauthorized error, trying to refresh access token")
 		if err := s.refreshAccessToken(ctx); err != nil {
 			return httpResp, fmt.Errorf("%s: %w", op, err)
 		}
 		logger.FromContext(ctx).Info("retrying request with new access token")
-		httpResp, err = s.doWithRetry(ctx, handler)
+		httpResp, err = s.doWithRetry(ctx, kind, handler)
 	}
 	if err != nil {
 		return httpResp, newAPIError(op, httpResp, err)

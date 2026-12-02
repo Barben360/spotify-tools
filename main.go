@@ -27,8 +27,8 @@ func main() {
 	case err := <-errChan:
 		exit(err)
 	case sig := <-sigChan:
-		// A playlist rewrite in progress runs to its end: stopping it
-		// halfway would leave the playlist truncated.
+		// Calls in flight are cancelled; the playlist is never left
+		// shorter (moves only), at worst partly sorted until the next run.
 		fmt.Fprintf(os.Stderr, "Received %s, shutting down (send it again to force)\n", sig)
 		cancel()
 		select {
