@@ -100,6 +100,10 @@ Removes the cached token file. Does not require Spotify app credentials. Never f
 - Playlists are sorted with single-item moves, never by replacing their content: a run interrupted by a failure or a SIGTERM leaves a playlist partly sorted, never shorter. A second SIGTERM forces exit.
 - Persist the token cache in a directory (volume) and point `SPOTIFY_TOOLS_CACHE_FILE` into it, as in `examples/docker-compose.yml`: a container recreated by an image update then keeps the session.
 
+### Playlist order
+
+Each target of `filter-playlists` is kept sorted by `order_by` (`added_at` or `release_date`), oldest first. Set `"order_direction": "desc"` to have the newest first: Spotify's mobile app cannot sort by release date, but its "Custom order" shows the playlist in this order.
+
 ## Run in Docker
 
 Using this tool in Docker is strongly advised (access and refresh tokens are written in clear on the disk). You can use [this public Docker image](https://ghcr.io/barben360/spotify-tools):

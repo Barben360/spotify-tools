@@ -67,6 +67,7 @@ main.go
 - **Retries**: `authExec` in `app/spotify/default/auth.go` wraps every API call: transient failures (network errors and timeouts, `429` honouring `Retry-After` up to 2 min, `500/502/503/504`) are retried with exponential backoff and jitter (`retry.go`, 5 attempts), and a `401` refreshes the access token once. A `nonIdempotent` call (appending items) is retried only on `429`: after a timeout or a `5xx` Spotify may have applied it, and a retry would add the items twice; the next run adds what is missing. Errors are `*APIError`, named after the operation (`get playlist <id>: 503 Service Unavailable: <Spotify message>`).
 - **Token persistence**: every token refresh rewrites the cache file atomically with mode 0600 (in place when it cannot be renamed over, e.g. a single bind-mounted file), keeping the new refresh token when Spotify rotates it, so a restart never needs a re-login.
 - **Fatal errors**: `spotify.ErrReauthRequired` (no refresh token, or `invalid_grant`) and `spotify.ErrInvalidClientCredentials` (`invalid_client`); `spotify.IsFatal` tells them apart from errors a later run can fix.
+- **Episodes in playlists**: playlists are read with `additional_types=track,episode`. Without it Spotify sends episodes in the shape of a track, without a release date, and `order_by: release_date` cannot sort them. The fake server of the tests does the same.
 - **Pagination**: Both playlist and show fetching loop over paginated API responses transparently.
 
 ## Available Commands
@@ -112,6 +113,7 @@ The config is a JSON array of `PlaylistFilterConfig` objects:
     "target_playlist_id": "<Spotify playlist ID to update>",
     "description": "Human-readable label (used in logs)",
     "order_by": "added_at" | "release_date",
+    "order_direction": "asc" | "desc",          // optional, default "asc" (oldest first)
     "add_latest_update_date_to_description": true | false,
     "latest_update_date_location": "Europe/Paris",
     "sources": [
@@ -136,7 +138,7 @@ Filter behaviour:
 4. Surviving items are appended to the target playlist (an item found by two sources once).
 5. Appended items get `added_at` = now locally, as Spotify dates them.
 6. Duplicates are removed (Spotify deletes by URI, every copy: the item is deleted then added back once).
-7. The playlist is sorted by `order_by` (stable: equal dates keep their order) with single-item moves (`range_start`/`insert_before`), never by replacing its content: an interrupted run leaves it partly sorted, never shorter. Positions count unavailable entries (`"track": null`), which end up after the sorted items. An already sorted playlist costs no call.
+7. The playlist is sorted by `order_by`, in `order_direction` (stable: equal dates keep their order) with single-item moves (`range_start`/`insert_before`), never by replacing its content: an interrupted run leaves it partly sorted, never shorter. Positions count unavailable entries (`"track": null`), which end up after the sorted items. An already sorted playlist costs no call.
 
 ## Development Setup
 

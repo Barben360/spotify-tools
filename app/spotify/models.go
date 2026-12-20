@@ -18,9 +18,11 @@ type PlaylistFilterConfig struct {
 	Sources          []*PlaylistFilterSource `json:"sources" validate:"required,dive,required"`
 	// OrderBy is the order of the items in the target playlist
 	// For items having no added time (e.g. shows), the release date is used as fallback
-	OrderBy                          PlaylistOrder `json:"order_by" validate:"omitempty,oneof=added_at release_date"`
-	AddLatestUpdateDateToDescription bool          `json:"add_latest_update_date_to_description" validate:"-"`
-	LatestUpdateDateLocation         string        `json:"latest_update_date_location" validate:"-"`
+	OrderBy PlaylistOrder `json:"order_by" validate:"omitempty,oneof=added_at release_date"`
+	// OrderDirection is ascending (oldest first) by default
+	OrderDirection                   PlaylistOrderDirection `json:"order_direction" validate:"omitempty,oneof=asc desc"`
+	AddLatestUpdateDateToDescription bool                   `json:"add_latest_update_date_to_description" validate:"-"`
+	LatestUpdateDateLocation         string                 `json:"latest_update_date_location" validate:"-"`
 }
 
 // Validate checks every target, so that a config error stops the program at
@@ -86,6 +88,13 @@ type PlaylistOrder string
 const (
 	PlaylistOrderAddedAt     PlaylistOrder = "added_at"
 	PlaylistOrderReleaseDate PlaylistOrder = "release_date"
+)
+
+type PlaylistOrderDirection string
+
+const (
+	PlaylistOrderAscending  PlaylistOrderDirection = "asc"
+	PlaylistOrderDescending PlaylistOrderDirection = "desc"
 )
 
 type PlaylistFilterSource struct {

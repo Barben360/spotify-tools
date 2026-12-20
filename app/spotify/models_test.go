@@ -1,6 +1,7 @@
 package spotify
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -31,6 +32,8 @@ func TestValidate(t *testing.T) {
 		{"source without id", func(c *PlaylistFilterConfig) { c.Sources[0].ShowID = "" }, "ShowID"},
 		{"both ids", func(c *PlaylistFilterConfig) { c.Sources[0].PlaylistID = "p" }, "set only one"},
 		{"bad order", func(c *PlaylistFilterConfig) { c.OrderBy = "name" }, "OrderBy"},
+		{"descending", func(c *PlaylistFilterConfig) { c.OrderDirection = "desc" }, ""},
+		{"bad direction", func(c *PlaylistFilterConfig) { c.OrderDirection = "down" }, "OrderDirection"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -59,5 +62,15 @@ func TestValidateSlice(t *testing.T) {
 	}
 	if err := (PlaylistFilterConfigSlice{validFilter()}).Validate(); err != nil {
 		t.Errorf("valid config: got %v", err)
+	}
+}
+
+func TestOrderDirectionIsReadFromTheConfig(t *testing.T) {
+	var c PlaylistFilterConfig
+	if err := json.Unmarshal([]byte(`{"order_by":"release_date","order_direction":"desc"}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.OrderDirection != PlaylistOrderDescending {
+		t.Errorf("OrderDirection = %q, want %q", c.OrderDirection, PlaylistOrderDescending)
 	}
 }

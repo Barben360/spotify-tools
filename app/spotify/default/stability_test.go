@@ -85,6 +85,11 @@ func (f *fakeSpotify) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			track := "null"
 			if id != "" {
 				track = f.episodeJSON(id, true)
+				// Like Spotify: without it, an episode comes in the shape
+				// of a track, which has no release date of its own.
+				if !strings.Contains(r.URL.Query().Get("additional_types"), "episode") {
+					track = strings.Replace(track, `"release_date"`, `"track_release_date"`, 1)
+				}
 			}
 			items = append(items, fmt.Sprintf(`{"added_at":"2026-01-01T00:00:00Z","track":%s}`, track))
 		}
@@ -448,6 +453,60 @@ func TestOutOfOrderAndDuplicatedPlaylistIsFixedWithoutReplacing(t *testing.T) {
 	}
 }
 
+func TestOlderEpisodeIsSortedAmongThePlaylistOnes(t *testing.T) {
+	env := newTestEnv(t, "valid", "refresh")
+	env.fake.releaseDates = map[string]string{"e1": "2026-01-01", "e2": "2026-01-02", "e3": "2026-01-03"}
+	env.fake.playlist = []string{"e2", "e3"}
+	env.fake.pageSize = 1 // e3 comes from the second page
+	env.fake.showEpisodes = []string{"e3", "e2", "e1"}
+
+	if err := env.s.UpdatePlaylistFilter(context.Background(), showFilter()); err != nil {
+		t.Fatalf("UpdatePlaylistFilter: %v", err)
+	}
+	if !slices.Equal(env.fake.playlist, []string{"e1", "e2", "e3"}) {
+		t.Errorf("playlist = %v, want [e1 e2 e3]", env.fake.playlist)
+	}
+}
+
+func TestDescendingOrderPutsNewestFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		orderBy                      spotify.PlaylistOrder
+		playlist, show, want, writes []string
+	}{
+		{"release date", spotify.PlaylistOrderReleaseDate,
+			[]string{"e1", "", "e3"}, []string{"e4", "e3", "e2", "e1"}, []string{"e4", "e3", "e2", "e1", ""}, nil},
+		{"already in order", spotify.PlaylistOrderReleaseDate,
+			[]string{"e3", "e2", "e1"}, []string{"e3", "e2", "e1"}, []string{"e3", "e2", "e1"}, []string{}},
+		{"same date keeps its order", spotify.PlaylistOrderReleaseDate,
+			[]string{"s1", "s2"}, []string{"s2", "s1"}, []string{"s1", "s2"}, []string{}},
+		// e1 is the oldest release but the latest addition.
+		{"added at", spotify.PlaylistOrderAddedAt,
+			[]string{"e2", "e3"}, []string{"e3", "e2", "e1"}, []string{"e1", "e2", "e3"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, "valid", "refresh")
+			env.fake.releaseDates = map[string]string{"e1": "2026-01-01", "e2": "2026-01-02", "e3": "2026-01-03", "e4": "2026-01-04",
+				"s1": "2026-02-01", "s2": "2026-02-01"}
+			env.fake.playlist = tc.playlist
+			env.fake.showEpisodes = tc.show
+			cfg := showFilter()
+			cfg.OrderBy = tc.orderBy
+			cfg.OrderDirection = spotify.PlaylistOrderDescending
+
+			if err := env.s.UpdatePlaylistFilter(context.Background(), cfg); err != nil {
+				t.Fatalf("UpdatePlaylistFilter: %v", err)
+			}
+			if !slices.Equal(env.fake.playlist, tc.want) {
+				t.Errorf("playlist = %q, want %q", env.fake.playlist, tc.want)
+			}
+			if tc.writes != nil && !slices.Equal(env.fake.writes, tc.writes) {
+				t.Errorf("writes = %v, want %v", env.fake.writes, tc.writes)
+			}
+		})
+	}
+}
+
 func TestUnavailableEntriesCountInPositions(t *testing.T) {
 	env := newTestEnv(t, "valid", "refresh")
 	env.fake.releaseDates = map[string]string{"e1": "2026-01-01", "e2": "2026-01-02"}
@@ -585,7 +644,7 @@ func TestSortKeepsTheOrderOfEqualDates(t *testing.T) {
 			ReleaseDateTime: time.Date(2026, 1, 1+(i*7)%5, 0, 0, 0, 0, time.UTC),
 		})
 	}
-	sortItems(items, spotify.PlaylistOrderReleaseDate)
+	sortItems(items, spotify.PlaylistOrderReleaseDate, spotify.PlaylistOrderAscending)
 	for i := 1; i < len(items); i++ {
 		prev, cur := items[i-1], items[i]
 		if prev.ReleaseDateTime.After(cur.ReleaseDateTime) {
