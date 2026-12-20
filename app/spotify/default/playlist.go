@@ -16,6 +16,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// playlistItemTypes asks Spotify for episodes as such: by default it sends
+// them in the shape of a track, without their release date.
+const playlistItemTypes = "track,episode"
+
 func (s *Spotify) GetPlaylist(ctx context.Context, playlistID string) (*spotify.Playlist, error) {
 	playlist, _, err := s.getPlaylist(ctx, playlistID)
 	return playlist, err
@@ -29,7 +33,7 @@ func (s *Spotify) getPlaylist(ctx context.Context, playlistID string) (*spotify.
 	if _, err := s.authExec(ctx, fmt.Sprintf("get playlist %s", playlistID), idempotent, func(ctx context.Context) (*http.Response, error) {
 		var err error
 		var httpResp *http.Response
-		resp, httpResp, err = s.httpOpenAPIClient.PlaylistsApi.GetPlaylist(ctx, playlistID).Execute()
+		resp, httpResp, err = s.httpOpenAPIClient.PlaylistsApi.GetPlaylist(ctx, playlistID).AdditionalTypes(playlistItemTypes).Execute()
 		return httpResp, err
 	}); err != nil {
 		return nil, nil, err
@@ -49,7 +53,7 @@ func (s *Spotify) getPlaylist(ctx context.Context, playlistID string) (*spotify.
 		if _, err := s.authExec(ctx, fmt.Sprintf("get items of playlist %s at offset %d", playlistID, pageOffset), idempotent, func(ctx context.Context) (*http.Response, error) {
 			var err error
 			var httpResp *http.Response
-			page, httpResp, err = s.httpOpenAPIClient.PlaylistsApi.GetPlaylistsTracks(ctx, playlistID).Offset(pageOffset).Limit(limit).Execute()
+			page, httpResp, err = s.httpOpenAPIClient.PlaylistsApi.GetPlaylistsTracks(ctx, playlistID).AdditionalTypes(playlistItemTypes).Offset(pageOffset).Limit(limit).Execute()
 			return httpResp, err
 		}); err != nil {
 			return nil, nil, err
@@ -199,7 +203,7 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 	}
 
 	// Add items at the end of the target playlist, in order
-	sortItems(itemsToAdd, filterConfig.OrderBy)
+	sortItems(itemsToAdd, filterConfig.OrderBy, filterConfig.OrderDirection)
 	if err := s.playlistAppendItems(ctx, filterConfig.TargetPlaylistID, itemsToAdd, nonIdempotent); err != nil {
 		return err
 	}
@@ -218,7 +222,7 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 		return err
 	}
 	wanted := slices.DeleteFunc(slices.Clone(entries), func(i *spotify.Item) bool { return i == nil })
-	sortItems(wanted, filterConfig.OrderBy)
+	sortItems(wanted, filterConfig.OrderBy, filterConfig.OrderDirection)
 	if err := s.playlistReorder(ctx, filterConfig.TargetPlaylistID, entries, wanted); err != nil {
 		return err
 	}
@@ -247,12 +251,15 @@ func (s *Spotify) UpdatePlaylistFilter(ctx context.Context, filterConfig *spotif
 
 // sortItems sorts in place, keeping the current order of items with equal
 // dates so that the order does not flip from one run to the next.
-func sortItems(items []*spotify.Item, orderBy spotify.PlaylistOrder) {
+func sortItems(items []*spotify.Item, orderBy spotify.PlaylistOrder, direction spotify.PlaylistOrderDirection) {
 	key := (*spotify.Item).GetFallbackDate
 	if orderBy == spotify.PlaylistOrderReleaseDate {
 		key = func(i *spotify.Item) time.Time { return i.ReleaseDateTime }
 	}
 	slices.SortStableFunc(items, func(a, b *spotify.Item) int {
+		if direction == spotify.PlaylistOrderDescending {
+			a, b = b, a
+		}
 		return key(a).Compare(key(b))
 	})
 }
